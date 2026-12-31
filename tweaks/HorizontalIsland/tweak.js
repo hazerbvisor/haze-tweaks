@@ -89,6 +89,18 @@ function accentColor() { return rgb(0.475, 0.753, 1.0); }     // #79c0ff
 function chargingColor() { return rgb(0.188, 0.82, 0.345); }  // #30d158
 function dangerColor() { return rgb(1.0, 0.27, 0.23); }
 
+function mediaAccentColor() {
+  const s = ((media.bundle || "") + " " + (media.appName || "")).toLowerCase();
+  if (s.includes("spotify")) return rgb(0.114, 0.725, 0.329);
+  if (s.includes("youtube") || s.includes("youtubelite")) return rgb(1.0, 0.0, 0.2);
+  if (s.includes("tiktok") || s.includes("ugc.ame")) return rgb(0.996, 0.173, 0.333);
+  if (s.includes("music") || s.includes("mediaplayer")) return rgb(0.98, 0.18, 0.28);
+  if (s.includes("podcast")) return rgb(0.6, 0.2, 1.0);
+  if (s.includes("soundcloud")) return rgb(1.0, 0.34, 0.0);
+  if (s.includes("apple.maps") || s.includes("maps")) return rgb(0.2, 0.78, 0.35);
+  return accentColor();
+}
+
 // App icon as SpringBoard has it (same private method NetHUD/DI use); nil falls back to SF Symbols.
 const appIconCache = {};
 function appIconForBundle(bundle) {
@@ -226,7 +238,7 @@ const media = {
   appName: "", bundle: "", duration: 0, rate: 0,
   baseElapsed: 0, baseAt: 0, holdUntil: 0,
   trackKey: "", artKey: "", artImage: null, artTried: "",
-  controller: null, sharedLookedUp: false, keysLogged: false,
+  controller: null, sharedLookedUp: false, keysLogged: false, shuffleOn: false, repeatOn: false,
 };
 
 function getMediaController() {
@@ -400,6 +412,21 @@ function mediaPrev() {
   const mc = getMediaController();
   if (mc) call(mc, "changeTrack:eventSource:", [-1, 0], null);
   scheduleSoon(200);
+}
+
+function mediaToggleShuffle() {
+  const mc = getMediaController();
+  if (mc) call(mc, "toggleShuffleForEventSource:", [0], null);
+  media.shuffleOn = !media.shuffleOn;
+  haptic(0);
+  if (refs.shuffleIcon) call(refs.shuffleIcon, "setTintColor:", [media.shuffleOn ? mediaAccentColor() : white(0.85)], null);
+}
+function mediaToggleRepeat() {
+  const mc = getMediaController();
+  if (mc) call(mc, "toggleRepeatForEventSource:", [0], null);
+  media.repeatOn = !media.repeatOn;
+  haptic(0);
+  if (refs.repeatIcon) call(refs.repeatIcon, "setTintColor:", [media.repeatOn ? mediaAccentColor() : white(0.85)], null);
 }
 
 // ---- battery / charging ----
@@ -1004,7 +1031,7 @@ function sizeFor(act, expanded, S) {
   if (!act) return [0, 0];
   if (expanded) {
     switch (act.type) {
-      case "media": return [Math.round(370 * S), Math.round((media.duration > 0 ? 178 : 146) * S)];
+      case "media": return [Math.round(360 * S), Math.round((media.duration > 0 ? 160 : 132) * S)];
       case "timer": return [Math.round(320 * S), Math.round(116 * S)];
       case "generic": return [Math.round(320 * S), Math.round(116 * S)];
       case "recording": return [Math.round(280 * S), Math.round(100 * S)];
@@ -1014,7 +1041,7 @@ function sizeFor(act, expanded, S) {
   }
   switch (act.type) {
     case "idle": return [Math.round(126 * S), Math.round(BASE_HEIGHT * S)];
-    case "media": return [Math.round(220 * S), Math.round(BASE_HEIGHT * S)];
+    case "media": return [Math.round(226 * S), Math.round(BASE_HEIGHT * S)];
     case "timer": return [Math.round(152 * S), Math.round(BASE_HEIGHT * S)];
     case "generic": return [Math.round(196 * S), Math.round(BASE_HEIGHT * S)];
     case "recording": return [Math.round(132 * S), Math.round(BASE_HEIGHT * S)];
@@ -1074,12 +1101,42 @@ function updateMarquee(now) {
 }
 
 function addMediaArtwork(x, y, size, radius) {
-  if (media.artImage) { addImageData(x, y, size, size, media.artImage, radius); return; }
-  const icon = appIconForBundle(media.bundle);
-  if (icon) { addImageData(x, y, size, size, icon, radius); return; }
-  const ph = addView(x, y, size, size, rgb(0.04, 0.15, 0.25));
-  roundView(ph, radius);
-  addImage(x + size * 0.22, y + size * 0.22, size * 0.56, size * 0.56, ["music.note"], 0.75);
+  // A wrapper carries the shadow/glow like Atoll's MinimalisticAlbumArtView; the image is clipped inside.
+  const wrap = addView(x, y, size, size, clearColor());
+  call(wrap, "setClipsToBounds:", [false], null);
+  const wl = call(wrap, "layer", [], null);
+  if (wl) {
+    call(wl, "setCornerRadius:", [radius], null);
+    call(wl, "setShadowColor:", [black(1)], null);
+    call(wl, "setShadowOpacity:", [0.45], null);
+    call(wl, "setShadowOffset:", [[0, 3]], null);
+    call(wl, "setShadowRadius:", [8], null);
+  }
+  const inner = call(K("UIView"), "alloc", [], null);
+  let iv = call(inner, "initWithFrame:", [[0, 0, size, size]], inner);
+  call(wrap, "addSubview:", [iv], null);
+  call(iv, "setClipsToBounds:", [true], null);
+  call(iv, "setBackgroundColor:", [rgb(0.11, 0.11, 0.13)], null);
+  const il = call(iv, "layer", [], null);
+  if (il) { call(il, "setCornerRadius:", [radius], null); call(il, "setCornerCurve:", ["continuous"], null); }
+  let imgView = null;
+  const img = media.artImage || appIconForBundle(media.bundle);
+  if (img) {
+    imgView = call(K("UIImageView"), "alloc", [], null);
+    imgView = call(imgView, "initWithFrame:", [[0, 0, size, size]], imgView);
+    call(imgView, "setImage:", [img], null);
+    call(imgView, "setContentMode:", [2], null);
+    call(imgView, "setClipsToBounds:", [true], null);
+    call(iv, "addSubview:", [imgView], null);
+  } else {
+    imgView = call(K("UIImageView"), "alloc", [], null);
+    imgView = call(imgView, "initWithFrame:", [[size * 0.25, size * 0.25, size * 0.5, size * 0.5]], imgView);
+    const sym = symbolImage(["music.note"]);
+    if (sym) call(imgView, "setImage:", [sym], null);
+    call(imgView, "setContentMode:", [1], null);
+    call(imgView, "setTintColor:", [white(0.65)], null);
+    call(iv, "addSubview:", [imgView], null);
+  }
 }
 
 function addIconImage(x, y, size, radius, image, bundle, symbols) {
@@ -1095,16 +1152,18 @@ function buildCompact(act, w, h, S) {
 
   if (act.type === "media") {
     const artS = 25 * S, ay = (h - artS) / 2;
-    addMediaArtwork(6 * S, ay, artS, 6 * S);
-    const waveW = 18 * S;
-    const mx = 6 * S + artS + 6 * S;
-    const mw = w - mx - waveW - 6 * S - 5 * S;
+    addMediaArtwork(7 * S, ay, artS, 6 * S);
+    const blockW = 30 * S;
+    const mx = 7 * S + artS + 6 * S;
+    const mw = w - mx - blockW - 6 * S;
+    const accent = mediaAccentColor();
     if (mw > 4) {
-      let text = media.title || media.appName || "Now Playing";
-      if (media.artist && media.artist !== media.appName) text += " — " + media.artist;
-      addMarquee(mx, 0, mw, h, text, 13, 0.25, primaryColor());
+      addLabelColor(mx, 5 * S, mw, 15 * S, media.title || media.appName || "Now Playing", 12, 0.42, white(1), 0, false);
+      addLabelColor(mx, 19 * S, mw, 13 * S, media.artist || media.appName || "", 10, 0.0, accent, 0, false);
     }
-    addWaveBars(w - 6 * S - waveW, h / 2, 3 * S, 2 * S, 4, 6 * S, 16 * S, accentColor());
+    const totalWave = 4 * 3 * S + 3 * 2 * S;
+    const waveX = w - 7 * S - blockW + (blockW - totalWave) / 2;
+    addWaveBars(waveX, h / 2, 3 * S, 2 * S, 4, 6 * S, 16 * S, accent);
     return;
   }
 
@@ -1167,43 +1226,59 @@ function buildCompact(act, w, h, S) {
 
 function buildExpanded(act, w, h, S) {
   if (act.type === "media") {
-    // DynamicIslandTweak's full panel layout: 64pt artwork, title/artist, waveform, progress,
-    // elapsed/remaining and a centered transport row at the bottom.
-    const artS = 64 * S;
-    addMediaArtwork(16 * S, 16 * S, artS, 10 * S);
-    const textX = 16 * S + artS + 12 * S;
-    const textW = w - textX - 60 * S;
-    addLabelColor(textX, 18 * S, textW, 24 * S, media.title || "Now Playing", 16.5, 0.45, white(1), 0, false);
-    addLabelColor(textX, 44 * S, textW, 19 * S, media.artist || media.appName || "", 13, 0.0, secondaryColor(), 0, false);
-    const barW = 4 * S, gap = 3 * S, totalBarW = 4 * barW + 3 * gap;
-    addWaveBars(w - 20 * S - totalBarW, 36 * S, barW, gap, 4, 12 * S, 24 * S, accentColor());
+    // Atoll's MinimalisticMusicPlayerView "Dynamic Island" layout: 50pt album art + title/artist
+    // + visualizer, compact progress row (elapsed / track / -remaining), and a 5-slot control row.
+    const padX = 14 * S, padTop = 14 * S;
+    const headerH = 50 * S;
+    const artS = 50 * S;
+    addMediaArtwork(padX, padTop, artS, 10 * S);
+    const accent = mediaAccentColor();
+    const blockW = 42 * S;
+    const textX = padX + artS + 10 * S;
+    const textW = w - textX - blockW - padX - 6 * S;
+    addLabelColor(textX, padTop + 5 * S, textW, 22 * S, media.title || "Now Playing", 14, 0.42, white(1), 0, false);
+    addLabelColor(textX, padTop + 27 * S, textW, 18 * S, media.artist || media.appName || "", 11.5, 0.2, accent, 0, false);
+    const totalWave = 4 * 3 * S + 3 * 2 * S;
+    const waveX = w - padX - blockW + (blockW - totalWave) / 2;
+    addWaveBars(waveX, padTop + headerH / 2, 3 * S, 2 * S, 4, 6 * S, 18 * S, accent);
 
+    let progressY = padTop + headerH;
     if (media.duration > 0) {
-      const px = 20 * S, pw = w - 40 * S, py = 92 * S, ph = 4 * S;
-      addView(px, py, pw, ph, white(0.22));
-      refs.progressX = px; refs.progressY = py; refs.progressWidth = pw; refs.progressH = ph;
-      refs.progressFill = addView(px, py, 1, ph, accentColor());
-      roundView(refs.progressFill, ph / 2);
-      refs.progressKnob = addView(px - 4 * S, py - 3 * S, 10 * S, 10 * S, white(1));
-      roundView(refs.progressKnob, 5 * S);
-      refs.elapsedLabel = addLabelColor(px, py + 10 * S, 60 * S, 14 * S, "0:00", 10.5, 0.3, secondaryColor(), 0, true);
-      refs.durationLabel = addLabelColor(w - px - 60 * S, py + 10 * S, 60 * S, 14 * S, "-0:00", 10.5, 0.3, secondaryColor(), 2, true);
+      const rowY = progressY + 7 * S, rowH = 14 * S;
+      const labelW = 44 * S;
+      refs.elapsedLabel = addLabelColor(padX, rowY, labelW, rowH, "0:00", 10.5, 0.35, secondaryColor(), 0, true);
+      refs.durationLabel = addLabelColor(w - padX - labelW, rowY, labelW, rowH, "-0:00", 10.5, 0.35, secondaryColor(), 2, true);
+      const barX = padX + labelW + 8 * S;
+      const barW = w - barX - padX - labelW - 8 * S;
+      const barH = 5 * S, barY = rowY + (rowH - barH) / 2;
+      addView(barX, barY, barW, barH, white(0.18));
+      refs.progressX = barX; refs.progressY = barY; refs.progressWidth = barW; refs.progressH = barH;
+      refs.progressFill = addView(barX, barY, 1, barH, accent);
+      roundView(refs.progressFill, barH / 2);
+      progressY = rowY + rowH;
+    } else {
+      progressY = padTop + headerH - 2 * S;
     }
-
-    const cy = h - 34 * S;
+    const controlsY = progressY + 8 * S;
+    const cy = controlsY + 27 * S;
     const cx = w / 2;
-    addImage(cx - 72 * S - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["backward.fill"], 0.95);
-    refs.playIcon = addImage(cx - 13 * S, cy - 13 * S, 26 * S, 26 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
+    const offsets = [-101 * S, -55 * S, 0, 55 * S, 101 * S];
+    refs.shuffleIcon = addImage(cx + offsets[0] - 9 * S, cy - 9 * S, 18 * S, 18 * S, ["shuffle"], 0.85);
+    if (refs.shuffleIcon && media.shuffleOn) call(refs.shuffleIcon, "setTintColor:", [accent], null);
+    addImage(cx + offsets[1] - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["backward.fill"], 0.95);
+    refs.playIcon = addImage(cx - 14 * S, cy - 14 * S, 28 * S, 28 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
     refs.playSymbol = media.playing ? "pause.fill" : "play.fill";
-    addImage(cx + 72 * S - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["forward.fill"], 0.95);
-    // Large control zones so tapping near an icon never falls through to collapse.
-    const hitY = h - 66 * S, hitH = 66 * S;
-    addHit(cx - 112 * S, hitY, 78 * S, hitH, () => { haptic(0); mediaPrev(); });
-    addHit(cx - 34 * S, hitY, 68 * S, hitH, () => { haptic(0); mediaToggle(); });
-    addHit(cx + 34 * S, hitY, 78 * S, hitH, () => { haptic(0); mediaNext(); });
+    addImage(cx + offsets[3] - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["forward.fill"], 0.95);
+    refs.repeatIcon = addImage(cx + offsets[4] - 9 * S, cy - 9 * S, 18 * S, 18 * S, ["repeat"], 0.85);
+    if (refs.repeatIcon && media.repeatOn) call(refs.repeatIcon, "setTintColor:", [accent], null);
+    const hitY = controlsY, hitH = 54 * S;
+    addHit(cx + offsets[0] - 24 * S, hitY, 48 * S, hitH, () => mediaToggleShuffle());
+    addHit(cx + offsets[1] - 26 * S, hitY, 52 * S, hitH, () => { haptic(0); mediaPrev(); });
+    addHit(cx - 30 * S, hitY, 60 * S, hitH, () => { haptic(0); mediaToggle(); });
+    addHit(cx + offsets[3] - 26 * S, hitY, 52 * S, hitH, () => { haptic(0); mediaNext(); });
+    addHit(cx + offsets[4] - 24 * S, hitY, 48 * S, hitH, () => mediaToggleRepeat());
     return;
   }
-
   if (act.type === "timer") {
     addImage(20 * S, 20 * S, 28 * S, 28 * S, ["timer"], 0.95);
     addLabelColor(58 * S, 18 * S, w - 78 * S, 22 * S, timerState.title || "Timer", 15.5, 0.45, white(1), 0, false);
@@ -1455,9 +1530,7 @@ function updateDynamic(now) {
         const fw = Math.max(1, refs.progressWidth * p);
         const f = call(refs.progressFill, "frame", [], [0, 0, 1, 4]);
         call(refs.progressFill, "setFrame:", [[refs.progressX || 20, f[1], fw, f[3]]], null);
-        if (refs.progressKnob) {
-          call(refs.progressKnob, "setFrame:", [[(refs.progressX || 20) + fw - 5 * currentScale(), (refs.progressY || 92) - 3 * currentScale(), 10 * currentScale(), 10 * currentScale()]], null);
-        }
+
       }
       updateWave(now);
       return;

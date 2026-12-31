@@ -19,10 +19,10 @@ projects, adapted for iPad.
   top-center touch hotspot capture touches even over apps.
 - Tap or long-press to expand, tap again or swipe up to collapse; spring morph animations and
   lightweight haptics.
-- **Now Playing:** artwork (or app icon fallback), scrolling title/artist marquee, animated 4-bar
-  waveform, and an expanded full player with 64pt artwork, title/artist, progress bar with
-  elapsed/remaining, and large previous / play-pause / next controls. Swipe left/right on the media
-  card for next/previous track.
+- **Now Playing (Atoll-style):** 50pt album art with shadow/rounded corners, title + artist tinted
+  with the app's accent color, animated 4-bar visualizer, compact progress row with elapsed and
+  `-remaining`, and a 5-slot control row (shuffle / previous / play-pause / next / repeat). Swipe
+  left/right on the media card for next/previous track.
 - **Notifications:** banner notifications are mirrored in the island with the app icon, title and
   message; tap to expand to two lines, swipe up/left or wait for the timeout to dismiss. Can be
   disabled in settings.
@@ -51,6 +51,13 @@ tweak.
 
 ## Changelog notes
 
+### 1.2.0
+
+- Ported the media player's visual design from **Atoll** (GPL-3.0): Atoll's Dynamic Island
+  proportions (50pt artwork, title/artist stack, accent-tinted visualizer and progress, elapsed /
+  `-remaining` progress row, 5-slot control row with shuffle/repeat), compact two-line title/artist
+  pill, neutral artwork placeholder and app-icon fallback.
+
 ### 1.1.1
 
 - Robust iOS 27 Now Playing metadata extraction (case-insensitive keys, bundle id from the
@@ -66,6 +73,9 @@ tweak.
   visible through track changes, and resolve friendly app names from bundles.
 
 ## Credits
+
+- [Atoll](https://github.com/Ebullioscopic/Atoll) by Ebullioscopic and contributors (GPL-3.0) —
+  media player visual design, Dynamic Island proportions and player layout adapted into JavaScript.
 
 The overlay architecture and interaction design are adapted from these MIT-licensed open-source tweaks:
 
