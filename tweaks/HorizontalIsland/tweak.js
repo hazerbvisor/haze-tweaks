@@ -226,7 +226,7 @@ const media = {
   appName: "", bundle: "", duration: 0, rate: 0,
   baseElapsed: 0, baseAt: 0, holdUntil: 0,
   trackKey: "", artKey: "", artImage: null, artTried: "",
-  controller: null, sharedLookedUp: false,
+  controller: null, sharedLookedUp: false, keysLogged: false,
 };
 
 function getMediaController() {
@@ -239,16 +239,33 @@ function getMediaController() {
   return media.controller;
 }
 
-function firstBySuffix(dict, suffixes) {
+function firstBySuffix(dict, suffixes, exclude) {
   if (!dict || typeof dict !== "object" || dict.__h) return undefined;
   let keys;
   try { keys = Object.keys(dict); } catch (e) { return undefined; }
   for (const suf of suffixes) {
+    const needle = String(suf).toLowerCase();
     for (const k of keys) {
-      if (k === suf || k.endsWith(suf)) return dict[k];
+      const lk = String(k).toLowerCase();
+      if (exclude && exclude.test(lk)) continue;
+      if (lk === needle || lk.endsWith(needle)) return dict[k];
     }
   }
   return undefined;
+}
+
+function friendlyBundleName(bundle) {
+  const b = String(bundle || "");
+  if (!b) return "";
+  const last = b.split(".").pop() || b;
+  const map = {
+    Music: "Music", MediaPlayer: "Music", mobiletimer: "Clock", Podcasts: "Podcasts",
+    YouTube: "YouTube", Spotify: "Spotify", TikTok: "TikTok", "com.apple.Maps": "Maps",
+    MobileSMS: "Messages", MobileMail: "Mail", FaceTime: "FaceTime", mobilephone: "Phone"
+  };
+  if (map[b]) return map[b];
+  if (map[last]) return map[last];
+  return last.replace(/([a-z])([A-Z])/g, "$1 $2");
 }
 
 function textValue(v) {
@@ -268,14 +285,19 @@ function mediaInfo(controller) {
 }
 
 function extractMedia(info) {
-  const title = textValue(firstBySuffix(info, ["NowPlayingInfoTitle", "Title"]));
-  const artist = textValue(firstBySuffix(info, ["NowPlayingInfoArtist", "Artist"]));
-  const album = textValue(firstBySuffix(info, ["NowPlayingInfoAlbum", "Album"]));
-  const duration = numberValue(firstBySuffix(info, ["NowPlayingInfoDuration", "Duration"]));
-  const elapsed = numberValue(firstBySuffix(info, ["NowPlayingInfoElapsedTime", "ElapsedTime"]));
-  const rate = numberValue(firstBySuffix(info, ["NowPlayingInfoPlaybackRate", "PlaybackRate"]));
-  const artwork = firstBySuffix(info, ["NowPlayingInfoArtworkData", "ArtworkData"]);
-  return { title, artist, album, duration, elapsed, rate, artwork };
+  const titleV = firstBySuffix(info, ["nowplayinginfotitle", "title"], /albumtitle|sorttitle|subtitle|artist/);
+  const artistV = firstBySuffix(info, ["nowplayinginfoartist", "artist", "albumartist"], /sort/);
+  const albumV = firstBySuffix(info, ["nowplayinginfoalbum", "album", "albumtitle"], /sort/);
+  const durationV = firstBySuffix(info, ["nowplayinginfoduration", "duration", "totaltime"]);
+  const elapsedV = firstBySuffix(info, ["nowplayinginfoelapsedtime", "elapsedtime", "elapsed"]);
+  const rateV = firstBySuffix(info, ["nowplayinginfoplaybackrate", "playbackrate"]);
+  const artV = firstBySuffix(info, ["nowplayinginfoartworkdata", "artworkdata"], /url|width|height|mime|type/);
+  const bundleV = firstBySuffix(info, ["clientbundleidentifier", "nowplayinginfobundleidentifier", "bundleidentifier", "bundleid"]);
+  return {
+    title: textValue(titleV), artist: textValue(artistV), album: textValue(albumV),
+    duration: numberValue(durationV), elapsed: numberValue(elapsedV), rate: numberValue(rateV),
+    artwork: artV, bundle: textValue(bundleV),
+  };
 }
 
 function mediaElapsed(now) {
@@ -294,8 +316,9 @@ function sampleMedia(now) {
   const ex = extractMedia(info);
   const app = call(mc, "nowPlayingApplication", [], null);
   let appName = textValue(call(app, "displayName", [], ""));
-  const bundle = textValue(call(app, "bundleIdentifier", [], ""));
-  if (!appName) appName = textValue(call(app, "bundleIdentifier", [], ""));
+  let bundle = textValue(call(app, "bundleIdentifier", [], ""));
+  if (!bundle && ex.bundle) bundle = ex.bundle;
+  if (!appName && bundle) appName = friendlyBundleName(bundle);
   const hasTrack = !!ex.title || !!ex.artist || bool(call(mc, "hasTrack", [], false), false) || playing;
   if (!hasTrack) {
     media.active = false;
@@ -303,7 +326,14 @@ function sampleMedia(now) {
     media.trackKey = "";
     return;
   }
-  const title = ex.title || appName || "Now Playing";
+  if (!media.keysLogged && info) {
+    media.keysLogged = true;
+    let keys = "";
+    try { keys = Object.keys(info).join(","); } catch (e) {}
+    log("HI: nowplaying keys=" + keys);
+    log("HI: nowplaying title=\"" + ex.title + "\" artist=\"" + ex.artist + "\" duration=" + ex.duration + " elapsed=" + ex.elapsed + " bundle=" + bundle + " app=" + appName);
+  }
+  const title = ex.title || appName || friendlyBundleName(bundle) || "Now Playing";
   const artist = ex.artist || (ex.title ? appName : "");
   const key = title + "\u0001" + artist + "\u0001" + ex.album + "\u0001" + appName + "\u0001" + bundle;
   const changed = key !== media.trackKey;
@@ -344,7 +374,7 @@ function sampleMedia(now) {
       if (img) media.artImage = img;
     } catch (e) {}
   }
-  if (playing) media.holdUntil = now + 2.5;
+  if (playing) media.holdUntil = now + 8.0;
   media.playing = playing;
   media.active = playing || now < media.holdUntil || (expandedByUser && currentType === "media");
 }
@@ -601,7 +631,10 @@ function sampleActivities() {
       if (!desc) continue;
       const bundle = textValue(call(desc, "platterTargetBundleIdentifier", [], ""));
       let appName = textValue(call(desc, "localizedAppName", [], ""));
-      if (!appName && bundle) appName = bundle.split(".").pop();
+      if (!appName && bundle) appName = friendlyBundleName(bundle);
+      if (!bundle && !appName) continue;
+      const mediaLike = /(music|spotify|youtube|podcast|media|soundcloud|tiktok|netflix|tv|player)/i.test(bundle + " " + appName);
+      if (mediaLike) continue;      // the Now Playing card handles music/media apps
       const important = bool(call(desc, "isImportant", [], false), false);
       const score = num(call(item, "relevanceScore", [], 0), 0);
       const key = (ident || "") + "|" + (bundle || "") + "|" + appName;
@@ -726,6 +759,7 @@ let refs = {};
 let idleVisibleUntil = 0;
 let lastRenderAt = 0;
 let cachedGeo = null;
+let pendingSwap = null;
 let windowVisible = false;
 let firstShownLogged = false;
 let sceneTries = 0;
@@ -807,6 +841,7 @@ function ensureWindow() {
 }
 
 function clearIslandVisual() {
+  pendingSwap = null;
   windowVisible = false;
   if (ui && ui.container) call(ui.container, "setHidden:", [true], null);
   currentAct = null;
@@ -954,7 +989,7 @@ function activitySignature(act, expanded) {
   let s = act.type + "|" + (expanded ? "1" : "0");
   if (act.type === "media") {
     s += "|" + media.title + "|" + media.artist + "|" + media.album + "|" + media.appName + "|" + media.bundle + "|" +
-         (media.playing ? "p" : "s") + "|" + (media.artImage ? "art" : "noart");
+         (media.duration > 0 ? "dur" : "nodur") + "|" + (media.artImage ? "art" : "noart");
   } else if (act.type === "notification") {
     s += "|" + notification.title + "|" + notification.message + "|" + notification.bundle + "|" + (notification.icon ? "icon" : "noicon");
   } else if (act.type === "timer") {
@@ -969,7 +1004,7 @@ function sizeFor(act, expanded, S) {
   if (!act) return [0, 0];
   if (expanded) {
     switch (act.type) {
-      case "media": return [Math.round(370 * S), Math.round(178 * S)];
+      case "media": return [Math.round(370 * S), Math.round((media.duration > 0 ? 178 : 146) * S)];
       case "timer": return [Math.round(320 * S), Math.round(116 * S)];
       case "generic": return [Math.round(320 * S), Math.round(116 * S)];
       case "recording": return [Math.round(280 * S), Math.round(100 * S)];
@@ -1143,24 +1178,29 @@ function buildExpanded(act, w, h, S) {
     const barW = 4 * S, gap = 3 * S, totalBarW = 4 * barW + 3 * gap;
     addWaveBars(w - 20 * S - totalBarW, 36 * S, barW, gap, 4, 12 * S, 24 * S, accentColor());
 
-    const px = 20 * S, pw = w - 40 * S, py = 92 * S, ph = 4 * S;
-    addView(px, py, pw, ph, white(0.22));
-    refs.progressX = px; refs.progressY = py; refs.progressWidth = pw; refs.progressH = ph;
-    refs.progressFill = addView(px, py, 1, ph, accentColor());
-    roundView(refs.progressFill, ph / 2);
-    refs.progressKnob = addView(px - 4 * S, py - 3 * S, 10 * S, 10 * S, white(1));
-    roundView(refs.progressKnob, 5 * S);
-    refs.elapsedLabel = addLabelColor(px, py + 10 * S, 60 * S, 14 * S, "0:00", 10.5, 0.3, secondaryColor(), 0, true);
-    refs.durationLabel = addLabelColor(w - px - 60 * S, py + 10 * S, 60 * S, 14 * S, "-0:00", 10.5, 0.3, secondaryColor(), 2, true);
+    if (media.duration > 0) {
+      const px = 20 * S, pw = w - 40 * S, py = 92 * S, ph = 4 * S;
+      addView(px, py, pw, ph, white(0.22));
+      refs.progressX = px; refs.progressY = py; refs.progressWidth = pw; refs.progressH = ph;
+      refs.progressFill = addView(px, py, 1, ph, accentColor());
+      roundView(refs.progressFill, ph / 2);
+      refs.progressKnob = addView(px - 4 * S, py - 3 * S, 10 * S, 10 * S, white(1));
+      roundView(refs.progressKnob, 5 * S);
+      refs.elapsedLabel = addLabelColor(px, py + 10 * S, 60 * S, 14 * S, "0:00", 10.5, 0.3, secondaryColor(), 0, true);
+      refs.durationLabel = addLabelColor(w - px - 60 * S, py + 10 * S, 60 * S, 14 * S, "-0:00", 10.5, 0.3, secondaryColor(), 2, true);
+    }
 
     const cy = h - 34 * S;
     const cx = w / 2;
     addImage(cx - 72 * S - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["backward.fill"], 0.95);
-    addImage(cx - 13 * S, cy - 13 * S, 26 * S, 26 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
+    refs.playIcon = addImage(cx - 13 * S, cy - 13 * S, 26 * S, 26 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
+    refs.playSymbol = media.playing ? "pause.fill" : "play.fill";
     addImage(cx + 72 * S - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["forward.fill"], 0.95);
-    addHit(cx - 72 * S - 22 * S, cy - 20 * S, 44 * S, 40 * S, () => { haptic(0); mediaPrev(); });
-    addHit(cx - 22 * S, cy - 20 * S, 44 * S, 40 * S, () => { haptic(0); mediaToggle(); });
-    addHit(cx + 72 * S - 22 * S, cy - 20 * S, 44 * S, 40 * S, () => { haptic(0); mediaNext(); });
+    // Large control zones so tapping near an icon never falls through to collapse.
+    const hitY = h - 66 * S, hitH = 66 * S;
+    addHit(cx - 112 * S, hitY, 78 * S, hitH, () => { haptic(0); mediaPrev(); });
+    addHit(cx - 34 * S, hitY, 68 * S, hitH, () => { haptic(0); mediaToggle(); });
+    addHit(cx + 34 * S, hitY, 78 * S, hitH, () => { haptic(0); mediaNext(); });
     return;
   }
 
@@ -1315,13 +1355,22 @@ function render(now) {
   const y = Math.round(topOffset());
   const rect = [x, y, w, h];
 
+  if (pendingSwap && pendingSwap.sig === sig) {
+    // A previous render started a size-changing morph; its timer will build the new content.
+    call(ui.win, "setHidden:", [false], null);
+    call(ui.container, "setHidden:", [false], null);
+    windowVisible = true;
+    currentAct = act;
+    return;
+  }
+  if (pendingSwap && pendingSwap.sig !== sig) pendingSwap = null;
+
   const needsRebuild = (sig !== currentSignature) || !lastRect || lastRect[2] !== w || lastRect[3] !== h;
   if (needsRebuild) {
     const oldRect = lastRect;
+    const oldSig = currentSignature;
     const radius = expanded ? Math.round(Math.min(34 * S, h * 0.30)) : Math.round(h / 2);
-    clearContent();
     call(ui.container, "setHidden:", [false], null);
-    call(ui.container, "setFrame:", [rect], null);
     call(ui.container, "setBackgroundColor:", [black(1)], null);
     call(ui.container, "setClipsToBounds:", [true], null);
     const clayer = call(ui.container, "layer", [], null);
@@ -1329,15 +1378,40 @@ function render(now) {
       call(clayer, "setCornerRadius:", [radius], null);
       call(clayer, "setCornerCurve:", ["continuous"], null);
     }
-    if (ui.content) call(ui.content, "setFrame:", [[0, 0, w, h]], null);
-    if (expanded) buildExpanded(act, w, h, S);
-    else buildCompact(act, w, h, S);
-    if (oldRect) animateWindowRect(oldRect, rect, radius);
-    else fadeInContent();
-    if (oldRect && (sig !== currentSignature)) fadeInContent();
-    lastRect = rect;
-    lastRadius = radius;
-    currentSignature = sig;
+    const sizeChanged = !!oldRect && (Math.abs(oldRect[2] - w) > 0.5 || Math.abs(oldRect[3] - h) > 0.5);
+    if (sizeChanged) {
+      // Keep the old content while the black shape morphs; swap in the new layout near the end
+      // so a big empty card or tiny content in a big card never shows.
+      call(ui.container, "setFrame:", [rect], null);
+      animateWindowRect(oldRect, rect, radius);
+      hitTargets = [];
+      lastRect = rect;
+      lastRadius = radius;
+      pendingSwap = { sig: sig, act: act, expanded: expanded, w: w, h: h, S: S };
+      const p = pendingSwap;
+      after(0.17, () => {
+        if (pendingSwap !== p || !active) return;
+        pendingSwap = null;
+        clearContent();
+        if (ui.content) call(ui.content, "setFrame:", [[0, 0, p.w, p.h]], null);
+        if (p.expanded) buildExpanded(p.act, p.w, p.h, p.S);
+        else buildCompact(p.act, p.w, p.h, p.S);
+        fadeInContent();
+        currentSignature = p.sig;
+        updateDynamic(nowSec());
+      });
+    } else {
+      clearContent();
+      call(ui.container, "setFrame:", [rect], null);
+      if (ui.content) call(ui.content, "setFrame:", [[0, 0, w, h]], null);
+      if (expanded) buildExpanded(act, w, h, S);
+      else buildCompact(act, w, h, S);
+      if (oldRect) animateWindowRect(oldRect, rect, radius);
+      fadeInContent();
+      lastRect = rect;
+      lastRadius = radius;
+      currentSignature = sig;
+    }
   } else {
     const frame = call(ui.container, "frame", [], null);
     if (!Array.isArray(frame) || Math.abs(frame[0] - x) > 0.5 || Math.abs(frame[1] - y) > 0.5 || Math.abs(frame[2] - w) > 0.5 || Math.abs(frame[3] - h) > 0.5) {
@@ -1362,6 +1436,13 @@ function updateDynamic(now) {
   if (!currentType || !ui) return;
   try {
     if (currentType === "media") {
+      if (refs.playIcon) {
+        const sym = media.playing ? "pause.fill" : "play.fill";
+        if (refs.playSymbol !== sym) {
+          const img = symbolImage([sym, "play.fill"]);
+          if (img) { call(refs.playIcon, "setImage:", [img], null); refs.playSymbol = sym; }
+        }
+      }
       const elapsed = mediaElapsed(now);
       const dur = media.duration || 0;
       if (refs.elapsedLabel) call(refs.elapsedLabel, "setText:", [formatTime(elapsed)], null);

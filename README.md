@@ -49,6 +49,22 @@ app's own layout. The native Dynamic Island itself is gated by the device tree
 (`island-notch-location`), not just MobileGestalt, so it cannot simply be switched on from a script
 tweak.
 
+## Changelog notes
+
+### 1.1.1
+
+- Robust iOS 27 Now Playing metadata extraction (case-insensitive keys, bundle id from the
+  now-playing info, app-name fallback, artwork/app-icon fallback) and a one-time log of the
+  now-playing keys/parsed fields.
+- Hide progress/remaining-time UI when the duration is unknown instead of showing `-0:00` and a
+  stuck knob.
+- Fixed expanded-control hit zones (large bottom row zones) and update the play/pause glyph without
+  rebuilding the card, so clicking controls no longer collapses/morphs the island.
+- Cleaner compact/expanded morph: the old content stays during the shape animation and the new
+  layout is swapped in near the end.
+- Skip generic Live Activity cards from media apps (the Now Playing card handles them), keep media
+  visible through track changes, and resolve friendly app names from bundles.
+
 ## Credits
 
 The overlay architecture and interaction design are adapted from these MIT-licensed open-source tweaks:

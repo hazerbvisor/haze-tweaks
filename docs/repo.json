@@ -5,12 +5,12 @@
   {
    "id": "com.hazerbvisor.horizontalisland",
    "name": "Horizontal Island",
-   "version": "1.1.0",
+   "version": "1.1.1",
    "author": "hazerbvisor",
-   "description": "A horizontal Dynamic Island for iPad in landscape, at the top center. Ported from the open-source Syzygy and DynamicIslandTweak designs: Now Playing marquee/artwork/waveform/full player, notifications, Live Activities, timers, charging, volume HUD and screen recording. Touches outside the island pass through to apps; tap or long-press to expand, swipe up/tap to collapse, swipe left/right on music for tracks.",
+   "description": "A horizontal Dynamic Island for iPad in landscape, at the top center. Ported from the open-source Syzygy and DynamicIslandTweak designs: Now Playing marquee/artwork/waveform/full player, notification banners, Live Activities, timers, charging, volume HUD and screen recording. Touches outside the island pass through to apps; tap or long-press to expand, swipe up/tap to collapse, swipe left/right on music for tracks.",
    "section": "Home Screen",
-   "file": "packages/com.hazerbvisor.horizontalisland-1.1.0.json",
-   "sha256": "9b7e1949788282dedbc10d8f4acc1dbe6a66a5d8d5a2102f75e2d4828db5474b",
+   "file": "packages/com.hazerbvisor.horizontalisland-1.1.1.json",
+   "sha256": "22f674eadf114570eb11b4d42d3477c0ea9463128ffddd23535f6e2a9f211dc7",
    "icon": "icons/com.hazerbvisor.horizontalisland.png"
   }
  ],
