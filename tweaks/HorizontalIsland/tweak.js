@@ -29,9 +29,13 @@ function K(name) {
   return classes[name];
 }
 
+let callErrorCount = 0;
 function call(obj, sel, args, fallback) {
   if (!obj) return fallback;
-  try { return obj.call(sel, ...(args || [])); } catch (e) { return fallback; }
+  try { return obj.call(sel, ...(args || [])); } catch (e) {
+    if (callErrorCount < 12 && pref("verbose")) { callErrorCount++; log("HI call " + sel + ": " + e); }
+    return fallback;
+  }
 }
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -93,6 +97,12 @@ function sbApp() {
 }
 
 let cachedScene = null;
+function usableScene(s) {
+  if (!s) return false;
+  const wins = call(s, "windows", [], null);
+  return Array.isArray(wins);
+}
+
 function activeScene() {
   if (cachedScene) return cachedScene;
   const app = sbApp();
@@ -100,20 +110,28 @@ function activeScene() {
     const manager = call(app, "windowSceneManager", [], null);
     if (manager) {
       const scene = call(manager, "activeDisplayWindowScene", [], null);
-      if (scene) { cachedScene = scene; return scene; }
+      if (usableScene(scene)) { cachedScene = scene; return scene; }
     }
     const scenes = call(app, "connectedScenes", [], null);
     if (scenes) {
-      const arr = call(scenes, "allObjects", [], null);
-      if (Array.isArray(arr) && arr.length) { cachedScene = arr[0]; return cachedScene; }
-      const one = call(scenes, "anyObject", [], null);
-      if (one) { cachedScene = one; return one; }
+      let arr = call(scenes, "allObjects", [], null);
+      if (!Array.isArray(arr)) {
+        const one = call(scenes, "anyObject", [], null);
+        arr = one ? [one] : [];
+      }
+      let first = null;
+      for (const s of arr) {
+        if (!usableScene(s)) continue;
+        if (bool(call(s, "isMainDisplayWindowScene", [], false), false)) { cachedScene = s; return s; }
+        if (!first) first = s;
+      }
+      if (first) { cachedScene = first; return first; }
     }
     const windows = call(app, "windows", [], null);
     if (Array.isArray(windows)) {
       for (const w of windows) {
         const s = call(w, "windowScene", [], null);
-        if (s) { cachedScene = s; return s; }
+        if (usableScene(s)) { cachedScene = s; return s; }
       }
     }
   }
@@ -121,7 +139,7 @@ function activeScene() {
   if (iconViews && iconViews.length) {
     const w = call(iconViews[0], "window", [], null);
     const s = call(w, "windowScene", [], null);
-    if (s) { cachedScene = s; return s; }
+    if (usableScene(s)) { cachedScene = s; return s; }
   }
   return null;
 }
@@ -378,10 +396,10 @@ function showVolume(value) {
 function onVolumeHUD(self, orig, value) {
   if (active && pref("volume")) {
     try { showVolume(num(value, 0)); } catch (e) {}
-    if (pref("replaceHUD")) return 1;       // suppress the stock volume HUD
+    if (pref("replaceHUD")) return true;    // suppress the stock volume HUD
   }
-  orig(value);
-  return 1;
+  orig();
+  return undefined;
 }
 
 // ---- screen recording indicator ----
@@ -418,7 +436,7 @@ function sampleRecording(now) {
 const timerState = { active: false, remaining: 0, duration: 0, polledAt: 0, title: "Timer", firing: false, manager: null, lookedUp: false };
 
 function sampleTimer(now) {
-  if (!pref("activities")) { timerState.active = false; return; }
+  if (!pref("activities") || !pref("clockTimer")) { timerState.active = false; return; }
   const Mgr = K("MTTimerManager");
   if (!Mgr) { timerState.active = false; return; }
   if (!timerState.lookedUp) {
@@ -552,6 +570,7 @@ let refs = {};
 let idleVisibleUntil = 0;
 let lastRenderAt = 0;
 let cachedGeo = null;
+let windowVisible = false;
 let sceneTries = 0;
 let sceneMissingLogged = false;
 
@@ -581,6 +600,7 @@ function createUI() {
   call(container, "setClipsToBounds:", [true], null);
   call(win, "addSubview:", [container], null);
   ui = { win, container, scene };
+  log("HI: window created");
   return true;
 }
 
@@ -598,6 +618,7 @@ function ensureWindow() {
 }
 
 function hideIsland() {
+  windowVisible = false;
   if (ui && ui.win) {
     call(ui.win, "setHidden:", [true], null);
   }
@@ -933,13 +954,13 @@ function animateWindowRect(oldRect, newRect, radius) {
 function render(now) {
   const geo = screenGeometry();
   cachedGeo = geo;
-  if (!geo.landscape) {
-    if (currentAct) hideIsland();
-    else if (ui && ui.win) call(ui.win, "setHidden:", [true], null);
-    return;
-  }
   if (!ensureWindow()) return;
   if (!active) { hideIsland(); return; }
+  if (!geo.landscape) {
+    if (currentAct) hideIsland();
+    else { windowVisible = false; if (ui && ui.win) call(ui.win, "setHidden:", [true], null); }
+    return;
+  }
 
   // Pick the activity to show.
   let act = pickActivity(now);
@@ -985,6 +1006,7 @@ function render(now) {
     }
   }
   call(ui.win, "setHidden:", [false], null);
+  windowVisible = true;
   currentAct = act;
   lastRenderAt = now;
   updateDynamic(now);
@@ -1154,8 +1176,19 @@ function handleEvent(event) {
   for (const touch of touches) {
     try {
       const phase = num(call(touch, "phase", [], -1), -1);
-      const pt = touchPoint(touch);
-      if (isOurWindow(pt.win)) {
+      if (phase === 2 || phase < 0) continue;                 // stationary / unknown
+      const win = call(touch, "window", [], null);
+      const ours = isOurWindow(win);
+      // Touches on other windows only matter when they begin (reveal the pill / collapse a card).
+      if (!ours && phase !== 0) continue;
+      const p = call(touch, "locationInWindow", [], [0, 0]);
+      let sx = num(p[0], 0), sy = num(p[1], 0);
+      if (win) {
+        const f = call(win, "frame", [], [0, 0, 0, 0]);
+        sx += num(f[0], 0); sy += num(f[1], 0);
+      }
+      const pt = { win, sx, sy, lx: num(p[0], 0), ly: num(p[1], 0) };
+      if (ours) {
         if (phase === 0) {                                    // UITouchPhaseBegan
           touchState = { sx: pt.sx, sy: pt.sy, lx: pt.lx, ly: pt.ly, started: Date.now(), moved: false };
         } else if (phase === 1) {                             // Moved
@@ -1200,12 +1233,16 @@ function handleEvent(event) {
   }
 }
 
+let firstEventLogged = false;
 function onSendEvent(self, orig, event) {
-  if (active) {
-    try { handleEvent(event); } catch (e) {}
+  if (active && (windowVisible || pref("showOnTouch"))) {
+    try {
+      if (!firstEventLogged) { firstEventLogged = true; log("HI: first touch event"); }
+      handleEvent(event);
+    } catch (e) {}
   }
-  orig(event);
-  return 1;
+  orig();
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,10 +1271,13 @@ function onTweakSwitch(state) {
   else scheduleSoon(0);
 }
 
+let firstTick = true;
+let tickErrorLogs = 0;
 function tick() {
   if (!active) return;
   const now = nowSec();
   try {
+    if (firstTick) log("HI: tick begin " + device.model + " " + device.system);
     // Volume fallback (also catches changes made from Control Center or hardware keys).
     if (pref("volume")) {
       const v = currentVolume();
@@ -1249,18 +1289,28 @@ function tick() {
         volume.lastSeen = v;
       }
     }
+    if (firstTick) log("HI: sampled volume");
     sampleBattery();
+    if (firstTick) log("HI: sampled battery " + battery.state + " " + battery.level);
     sampleMedia(now);
+    if (firstTick) log("HI: sampled media active=" + media.active + " title=" + media.title);
     sampleRecording(now);
+    if (firstTick) log("HI: sampled recording active=" + recording.active);
     sampleTimer(now);
+    if (firstTick) log("HI: sampled timer active=" + timerState.active);
     sampleActivities();
+    if (firstTick) log("HI: sampled activities primary=" + (generic.primary ? generic.primary.title : "-"));
     // Expire idle visibility and volume state naturally; render decides what to show.
     if (idleVisibleUntil && now > idleVisibleUntil && (!currentAct || currentAct.type === "idle")) {
       idleVisibleUntil = 0;
     }
     render(now);
+    if (firstTick) {
+      firstTick = false;
+      log("HI: first render ok " + (cachedGeo ? cachedGeo.W + "x" + cachedGeo.H + " landscape=" + cachedGeo.landscape : "nogeo") + " type=" + currentType);
+    }
   } catch (e) {
-    verboseLog("tick: " + e);
+    if (tickErrorLogs++ < 5) log("HI: tick error " + e);
   }
 }
 
@@ -1275,12 +1325,23 @@ function waveTick() {
 // Start
 // ---------------------------------------------------------------------------
 let hooked = 0;
-try { if (hook("SpringBoard", "sendEvent:", onSendEvent)) hooked++; } catch (e) {}
-try { if (hook("SBVolumeControl", "_presentVolumeHUDWithVolume:", onVolumeHUD)) hooked++; } catch (e) {}
+let hooksInstalled = false;
+function installHooks() {
+  if (hooksInstalled) return;
+  hooksInstalled = true;
+  try { if (hook("SpringBoard", "sendEvent:", onSendEvent)) hooked++; } catch (e) { log("HI: sendEvent hook error " + e); }
+  try { if (hook("SBVolumeControl", "_presentVolumeHUDWithVolume:", onVolumeHUD)) hooked++; } catch (e) { log("HI: volume hook error " + e); }
+  log("HI: hooks installed " + hooked);
+}
 
 onPrefs(onPrefsChanged);
 onSwitch(onTweakSwitch);
 every(POLL, tick);
 every(0.16, waveTick);
-tick();
-log("Horizontal Island started (" + hooked + " hooks, " + device.model + ", iOS " + device.system + ")");
+log("HI: loaded " + device.model + " iOS " + device.system);
+after(0.4, () => {
+  if (!active) return;
+  tick();
+  installHooks();
+});
+log("Horizontal Island started (" + device.model + ", iOS " + device.system + ")");

@@ -1,21 +1,86 @@
 {
   "id": "com.hazerbvisor.horizontalisland",
   "name": "Horizontal Island",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "hazerbvisor",
   "section": "Home Screen",
   "description": "A horizontal Dynamic Island for iPad in landscape, at the top center: Now Playing, timers, Live Activities, charging, volume, screen recording, and more. The black pill appears when you touch the top center or when there is an active activity. Tap the pill to expand it; tap or swipe up to collapse it.",
   "prefs": [
-    { "key": "showOnTouch", "title": "Show the idle pill when you touch the top center", "kind": "switch", "default": true },
-    { "key": "media", "title": "Now Playing", "kind": "switch", "default": true },
-    { "key": "activities", "title": "Live Activities (timers, calls, apps)", "kind": "switch", "default": true },
-    { "key": "charging", "title": "Charging and battery", "kind": "switch", "default": true },
-    { "key": "volume", "title": "Volume HUD", "kind": "switch", "default": true },
-    { "key": "replaceHUD", "title": "Replace the system volume HUD", "kind": "switch", "default": true },
-    { "key": "recording", "title": "Screen recording indicator", "kind": "switch", "default": true },
-    { "key": "scale", "title": "Island scale (%)", "kind": "slider", "default": 100, "min": 80, "max": 130, "step": 5 },
-    { "key": "top", "title": "Distance from the top (pt)", "kind": "slider", "default": 8, "min": 0, "max": 40, "step": 1 },
-    { "key": "verbose", "title": "Log activity changes", "kind": "switch", "default": false },
-    { "kind": "note", "title": "Shown only in landscape, centered at the top of the screen." }
+    {
+      "key": "showOnTouch",
+      "title": "Show the idle pill when you touch the top center",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "media",
+      "title": "Now Playing",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "activities",
+      "title": "Live Activities (timers, calls, apps)",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "clockTimer",
+      "title": "Clock timer countdown (experimental; reads MobileTimer)",
+      "kind": "switch",
+      "default": false
+    },
+    {
+      "key": "charging",
+      "title": "Charging and battery",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "volume",
+      "title": "Volume HUD",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "replaceHUD",
+      "title": "Replace the system volume HUD",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "recording",
+      "title": "Screen recording indicator",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "scale",
+      "title": "Island scale (%)",
+      "kind": "slider",
+      "default": 100,
+      "min": 80,
+      "max": 130,
+      "step": 5
+    },
+    {
+      "key": "top",
+      "title": "Distance from the top (pt)",
+      "kind": "slider",
+      "default": 8,
+      "min": 0,
+      "max": 40,
+      "step": 1
+    },
+    {
+      "key": "verbose",
+      "title": "Log activity changes",
+      "kind": "switch",
+      "default": false
+    },
+    {
+      "kind": "note",
+      "title": "Shown only in landscape, centered at the top of the screen."
+    }
   ]
 }

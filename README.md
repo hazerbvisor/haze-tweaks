@@ -17,7 +17,9 @@ A horizontal Dynamic Island for **iPad in landscape**, centered at the top of th
 - Tap or long-press an activity pill to expand it; tap it again (or swipe up) to collapse it.
 - **Now Playing:** artwork, title, artist/album, progress bar and times, previous / play-pause / next,
   and an animated waveform.
-- **Timers:** Clock's running timer with a live countdown (when MobileTimer is reachable in SpringBoard).
+- **Timers:** Clock's running timer appears as a Live Activity pill/card. An optional experimental
+  countdown mode (**Clock timer countdown**) reads MobileTimer; it is off by default because that
+  cross-process timer call is not safe on every build.
 - **Live Activities:** scheduled apps' ActivityKit items as a clean compact pill and expanded card with
   the app name and a matching SF Symbol (calls, maps, delivery, hotspot, AirDrop, and so on).
 - **Charging and battery:** compact percentage and expanded charging card.
