@@ -344,7 +344,7 @@ function mediaPrev() {
 }
 
 // ---- battery / charging ----
-const battery = { state: 0, level: 0, enabled: false };
+const battery = { state: 0, level: 0, enabled: false, wasPlugged: false, showUntil: 0 };
 
 function sampleBattery() {
   let dev = call(K("UIDevice"), "currentDevice", [], null);
@@ -357,6 +357,10 @@ function sampleBattery() {
   let lvl = num(call(dev, "batteryLevel", [], 0), 0);
   if (!(lvl >= 0 && lvl <= 1)) lvl = 0;
   battery.level = lvl;
+  const plugged = battery.state === 2 || battery.state === 3;
+  if (plugged && !battery.wasPlugged) battery.showUntil = nowSec() + 2.8;
+  if (!plugged) battery.showUntil = 0;
+  battery.wasPlugged = plugged;
 }
 
 function batterySymbol() {
@@ -627,6 +631,11 @@ function createUI() {
   const containerC = K("UIView");
   let container = call(containerC, "alloc", [], null);
   container = call(container, "initWithFrame:", [[0, 0, 10, 10]], container);
+  let content = call(containerC, "alloc", [], null);
+  content = call(content, "initWithFrame:", [[0, 0, 10, 10]], content);
+  call(content, "setBackgroundColor:", [clearColor()], null);
+  call(content, "setUserInteractionEnabled:", [false], null);
+  call(container, "addSubview:", [content], null);
   if (rootView) {
     call(rootView, "setBackgroundColor:", [clearColor()], null);
     call(rootView, "setUserInteractionEnabled:", [false], null);
@@ -636,13 +645,21 @@ function createUI() {
   call(win, "setBackgroundColor:", [clearColor()], null);
   call(win, "setOpaque:", [false], null);
   call(win, "setTag:", [TAG], null);
-  // Pass touches through: SpringBoard's sendEvent hook sees the touches on its own windows and maps
-  // them into our root view's coordinate space.
-  call(win, "setUserInteractionEnabled:", [false], null);
+  // The window is full-screen and interactive; a hitTest hook passes touches outside the island
+  // through to the windows/apps below, like Syzygy/DIWindow do on jailbroken devices.
+  call(win, "setUserInteractionEnabled:", [true], null);
   call(win, "setHidden:", [true], null);
   call(container, "setUserInteractionEnabled:", [false], null);
+  call(container, "setHidden:", [true], null);
   call(container, "setBackgroundColor:", [black(1)], null);
   call(container, "setClipsToBounds:", [true], null);
+  const cl = call(container, "layer", [], null);
+  if (cl) {
+    call(cl, "setCornerCurve:", ["continuous"], null);
+    call(cl, "setBorderWidth:", [0.5], null);
+    const bc = call(K("UIColor"), "colorWithWhite:alpha:", [1, 0.08], null);
+    if (bc) call(cl, "setBorderColor:", [bc], null);
+  }
   const screen = call(K("UIScreen"), "mainScreen", [], null);
   const sb = call(screen, "bounds", [], null);
   if (Array.isArray(sb) && sb.length >= 4) call(win, "setFrame:", [sb], null);
@@ -650,7 +667,7 @@ function createUI() {
   if (rootView) call(rootView, "addSubview:", [container], null);
   else call(win, "addSubview:", [container], null);
   call(win, "layoutIfNeeded", [], null);
-  ui = { win, container, rootView, vc, scene };
+  ui = { win, container, content, rootView, vc, scene };
   log("HI: window created sceneRole=" + (cachedSceneRole || "?") + " root=" + (rootView ? "yes" : "no"));
   return true;
 }
@@ -668,11 +685,9 @@ function ensureWindow() {
   return true;
 }
 
-function hideIsland() {
+function clearIslandVisual() {
   windowVisible = false;
-  if (ui && ui.win) {
-    call(ui.win, "setHidden:", [true], null);
-  }
+  if (ui && ui.container) call(ui.container, "setHidden:", [true], null);
   currentAct = null;
   currentType = null;
   currentSignature = "";
@@ -680,6 +695,12 @@ function hideIsland() {
   lastRect = null;
   hitTargets = [];
   refs = {};
+  touchState = null;
+}
+
+function hideIsland() {
+  clearIslandVisual();
+  if (ui && ui.win) call(ui.win, "setHidden:", [true], null);
 }
 
 // -- view factories --
@@ -699,7 +720,7 @@ function addLabel(x, y, w, h, text, size, weight, alpha, align, mono) {
   call(v, "setNumberOfLines:", [1], null);
   call(v, "setBackgroundColor:", [clearColor()], null);
   call(v, "setUserInteractionEnabled:", [false], null);
-  call(ui.container, "addSubview:", [v], null);
+  call(ui.content || ui.container, "addSubview:", [v], null);
   return v;
 }
 
@@ -711,7 +732,7 @@ function addImage(x, y, w, h, symbols, alpha) {
   call(iv, "setContentMode:", [1], null);       // aspect fit
   call(iv, "setTintColor:", [white(alpha === undefined ? 1 : alpha)], null);
   call(iv, "setUserInteractionEnabled:", [false], null);
-  call(ui.container, "addSubview:", [iv], null);
+  call(ui.content || ui.container, "addSubview:", [iv], null);
   return iv;
 }
 
@@ -730,7 +751,7 @@ function addView(x, y, w, h, color) {
   v = call(v, "initWithFrame:", [[x, y, w, h]], v);
   call(v, "setBackgroundColor:", [color], null);
   call(v, "setUserInteractionEnabled:", [false], null);
-  call(ui.container, "addSubview:", [v], null);
+  call(ui.content || ui.container, "addSubview:", [v], null);
   return v;
 }
 
@@ -743,7 +764,7 @@ function addImageData(x, y, w, h, image, radius) {
   const layer = call(iv, "layer", [], null);
   if (layer) call(layer, "setCornerRadius:", [radius], null);
   call(iv, "setUserInteractionEnabled:", [false], null);
-  call(ui.container, "addSubview:", [iv], null);
+  call(ui.content || ui.container, "addSubview:", [iv], null);
   return iv;
 }
 
@@ -758,7 +779,8 @@ function addHit(x, y, w, h, fn) {
 }
 
 function clearContent() {
-  const subs = call(ui.container, "subviews", [], null);
+  const host = ui.content || ui.container;
+  const subs = call(host, "subviews", [], null);
   if (Array.isArray(subs)) for (const s of subs) call(s, "removeFromSuperview", [], null);
   hitTargets = [];
   refs = {};
@@ -780,7 +802,8 @@ function pickActivity(now) {
   if (recording.active && pref("recording")) return { type: "recording" };
   if (timerState.active) return { type: "timer" };
   if (generic.active && generic.primary && pref("activities")) return { type: "generic", item: generic.primary };
-  if (pref("charging") && (battery.state === 2 || battery.state === 3)) return { type: "charging" };
+  if (pref("charging") && (battery.state === 2 || battery.state === 3) &&
+      (now < battery.showUntil || (expandedByUser && currentType === "charging"))) return { type: "charging" };
   if (now < idleVisibleUntil && pref("showOnTouch")) return { type: "idle" };
   return null;
 }
@@ -820,7 +843,7 @@ function sizeFor(act, expanded, S) {
     case "generic": return [Math.round(190 * S), Math.round(BASE_HEIGHT * S)];
     case "recording": return [Math.round(132 * S), Math.round(BASE_HEIGHT * S)];
     case "charging": return [Math.round(128 * S), Math.round(BASE_HEIGHT * S)];
-    case "volume": return [Math.round(210 * S), Math.round(BASE_HEIGHT * S)];
+    case "volume": return [Math.round(230 * S), Math.round(BASE_HEIGHT * S)];
     default: return [Math.round(126 * S), Math.round(BASE_HEIGHT * S)];
   }
 }
@@ -835,9 +858,7 @@ function buildCompact(act, w, h, S) {
     const iy = (h - iconSize) / 2;
     if (media.artImage) addImageData(6 * S, iy, iconSize, iconSize, media.artImage, 6 * S);
     else addImage(9 * S, (h - 20 * S) / 2, 20 * S, 20 * S, ["music.note"], 0.95);
-    const waveArea = 20 * S;
-    const title = media.title || media.appName || "Now Playing";
-    addLabel(38 * S, 0, w - 38 * S - waveArea - 18 * S, h, title, 12.5, 0.4, 0.95, 0, false);
+    addLabel(38 * S, 0, w - 38 * S - 34 * S, h, media.title || media.appName || "", 12.2, 0.35, 0.8, 0, false);
     refs.wave = [];
     const barW = 2.4 * S, gap = 2.7 * S;
     const wx = w - 10 * S - (barW * 4 + gap * 3);
@@ -875,12 +896,13 @@ function buildCompact(act, w, h, S) {
     const v = volume.value < 0 ? 0 : volume.value;
     const sym = v <= 0.001 ? ["speaker.slash.fill"] : v < 0.34 ? ["speaker.fill"] : v < 0.67 ? ["speaker.wave.1.fill"] : v < 0.95 ? ["speaker.wave.2.fill"] : ["speaker.wave.3.fill"];
     refs.volIcon = addImage(11 * S, (h - 18 * S) / 2, 20 * S, 18 * S, sym, 1);
-    const bx = 38 * S, bw = w - 54 * S, bh = 5 * S, by = (h - bh) / 2;
+    const bx = 38 * S, bw = w - 90 * S, bh = 5 * S, by = (h - bh) / 2;
     addView(bx, by, bw, bh, white(0.25));
     refs.volWidth = bw;
     refs.volFill = addView(bx, by, Math.max(1, bw * v), bh, white(0.95));
     roundView(refs.volFill, bh / 2);
     refs.volBarX = bx;
+    refs.volLabel = addLabel(w - 48 * S, 0, 38 * S, h, Math.round(v * 100) + "%", 12, 0.45, 1, 2, true);
     return;
   }
 }
@@ -960,62 +982,91 @@ function buildExpanded(act, w, h, S) {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
-function animateWindowRect(oldRect, newRect, radius) {
+function makeMotionAnim(keyPath, fromValue, toValue, duration) {
+  let anim = call(K("CASpringAnimation"), "animationWithKeyPath:", [keyPath], null);
+  if (anim) {
+    call(anim, "setFromValue:", [fromValue], null);
+    call(anim, "setToValue:", [toValue], null);
+    call(anim, "setMass:", [1.0], null);
+    call(anim, "setStiffness:", [280.0], null);
+    call(anim, "setDamping:", [24.0], null);
+    call(anim, "setInitialVelocity:", [0.0], null);
+    call(anim, "setDuration:", [duration], null);
+    return anim;
+  }
+  anim = call(K("CABasicAnimation"), "animationWithKeyPath:", [keyPath], null);
+  if (!anim) return null;
+  call(anim, "setFromValue:", [fromValue], null);
+  call(anim, "setToValue:", [toValue], null);
+  call(anim, "setDuration:", [duration], null);
+  const tf = call(K("CAMediaTimingFunction"), "functionWithName:", ["easeInEaseOut"], null);
+  if (tf) call(anim, "setTimingFunction:", [tf], null);
+  return anim;
+}
+
+function animateWindowRect(oldRect, newRect, newRadius) {
   try {
     if (!ui || !ui.container || !oldRect || !newRect) return;
     const ow = oldRect[2], oh = oldRect[3], nw = newRect[2], nh = newRect[3];
     if (ow <= 0 || oh <= 0 || nw <= 0 || nh <= 0) return;
-    if (Math.abs(ow - nw) < 1 && Math.abs(oh - nh) < 1 && Math.abs(oldRect[0] - newRect[0]) < 1 && Math.abs(oldRect[1] - newRect[1]) < 1) return;
-    const winLayer = call(ui.container, "layer", [], null);
-    if (!winLayer) return;
-    const oldCenter = [ow / 2, oh / 2];
-    const newCenter = [nw / 2, nh / 2];
-    const oldBounds = [0, 0, ow, oh], newBounds = [0, 0, nw, nh];
-    const posAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["position"], null);
-    if (posAnim) {
-      call(posAnim, "setFromValue:", [call(K("NSValue"), "valueWithCGPoint:", [oldCenter], null)], null);
-      call(posAnim, "setToValue:", [call(K("NSValue"), "valueWithCGPoint:", [newCenter], null)], null);
-      call(posAnim, "setDuration:", [0.26], null);
-      const tf = call(K("CAMediaTimingFunction"), "functionWithName:", ["easeInEaseOut"], null);
-      if (tf) call(posAnim, "setTimingFunction:", [tf], null);
-      call(winLayer, "addAnimation:forKey:", [posAnim, "hi.position"], null);
+    const layer = call(ui.container, "layer", [], null);
+    if (!layer) return;
+    const oldCenter = [oldRect[0] + ow / 2, oldRect[1] + oh / 2];
+    const newCenter = [newRect[0] + nw / 2, newRect[1] + nh / 2];
+    if (Math.abs(oldCenter[0] - newCenter[0]) > 0.5 || Math.abs(oldCenter[1] - newCenter[1]) > 0.5) {
+      const a = makeMotionAnim("position",
+        call(K("NSValue"), "valueWithCGPoint:", [oldCenter], null),
+        call(K("NSValue"), "valueWithCGPoint:", [newCenter], null), 0.46);
+      if (a) call(layer, "addAnimation:forKey:", [a, "hi.position"], null);
     }
-    const boundsAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["bounds"], null);
-    if (boundsAnim) {
-      call(boundsAnim, "setFromValue:", [call(K("NSValue"), "valueWithCGRect:", [oldBounds], null)], null);
-      call(boundsAnim, "setToValue:", [call(K("NSValue"), "valueWithCGRect:", [newBounds], null)], null);
-      call(boundsAnim, "setDuration:", [0.26], null);
-      const tf2 = call(K("CAMediaTimingFunction"), "functionWithName:", ["easeInEaseOut"], null);
-      if (tf2) call(boundsAnim, "setTimingFunction:", [tf2], null);
-      call(winLayer, "addAnimation:forKey:", [boundsAnim, "hi.bounds"], null);
+    if (Math.abs(ow - nw) > 0.5 || Math.abs(oh - nh) > 0.5) {
+      const a = makeMotionAnim("bounds",
+        call(K("NSValue"), "valueWithCGRect:", [[0, 0, ow, oh]], null),
+        call(K("NSValue"), "valueWithCGRect:", [[0, 0, nw, nh]], null), 0.46);
+      if (a) call(layer, "addAnimation:forKey:", [a, "hi.bounds"], null);
     }
-    const containerLayer = call(ui.container, "layer", [], null);
-    if (containerLayer && Math.abs(lastRadius - radius) > 0.5) {
-      const rAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["cornerRadius"], null);
-      if (rAnim) {
-        call(rAnim, "setFromValue:", [lastRadius], null);
-        call(rAnim, "setToValue:", [radius], null);
-        call(rAnim, "setDuration:", [0.26], null);
-        call(containerLayer, "addAnimation:forKey:", [rAnim, "hi.radius"], null);
-      }
+    if (Math.abs(lastRadius - newRadius) > 0.5) {
+      const a = makeMotionAnim("cornerRadius", lastRadius, newRadius, 0.40);
+      if (a) call(layer, "addAnimation:forKey:", [a, "hi.radius"], null);
     }
   } catch (e) {}
 }
 
+function fadeInContent() {
+  try {
+    if (!ui || !ui.content) return;
+    const layer = call(ui.content, "layer", [], null);
+    if (!layer) return;
+    call(layer, "setOpacity:", [1.0], null);
+    const a = call(K("CABasicAnimation"), "animationWithKeyPath:", ["opacity"], null);
+    if (a) {
+      call(a, "setFromValue:", [0.0], null);
+      call(a, "setToValue:", [1.0], null);
+      call(a, "setDuration:", [0.2], null);
+      const tf = call(K("CAMediaTimingFunction"), "functionWithName:", ["easeOut"], null);
+      if (tf) call(a, "setTimingFunction:", [tf], null);
+      call(layer, "addAnimation:forKey:", [a, "hi.fade"], null);
+    }
+  } catch (e) {}
+}
 function render(now) {
   const geo = screenGeometry();
   cachedGeo = geo;
   if (!ensureWindow()) return;
   if (!active) { hideIsland(); return; }
   if (!geo.landscape) {
-    if (currentAct) hideIsland();
-    else { windowVisible = false; if (ui && ui.win) call(ui.win, "setHidden:", [true], null); }
+    hideIsland();
     return;
   }
 
   // Pick the activity to show.
   let act = pickActivity(now);
-  if (!act) { hideIsland(); return; }
+  if (!act) {
+    clearIslandVisual();
+    // Keep the (transparent) window around as a top-center touch hotspot when showOnTouch is on.
+    if (ui && ui.win) call(ui.win, "setHidden:", [!pref("showOnTouch")], null);
+    return;
+  }
 
   if (act.type !== currentType) {
     currentType = act.type;
@@ -1034,17 +1085,20 @@ function render(now) {
   const needsRebuild = (sig !== currentSignature) || !lastRect || lastRect[2] !== w || lastRect[3] !== h;
   if (needsRebuild) {
     const oldRect = lastRect;
-    const radius = expanded ? Math.round(28 * S) : Math.round(h / 2);
+    const radius = expanded ? Math.round(Math.min(36 * S, h * 0.32)) : Math.round(h / 2);
     clearContent();
+    call(ui.container, "setHidden:", [false], null);
     call(ui.container, "setFrame:", [rect], null);
     call(ui.container, "setBackgroundColor:", [black(1)], null);
     call(ui.container, "setClipsToBounds:", [true], null);
     const clayer = call(ui.container, "layer", [], null);
     if (clayer) call(clayer, "setCornerRadius:", [radius], null);
+    if (ui.content) call(ui.content, "setFrame:", [[0, 0, w, h]], null);
     if (expanded) buildExpanded(act, w, h, S);
     else buildCompact(act, w, h, S);
-
     if (oldRect) animateWindowRect(oldRect, rect, radius);
+    else fadeInContent();
+    if (oldRect && (sig !== currentSignature)) fadeInContent();
     lastRect = rect;
     lastRadius = radius;
     currentSignature = sig;
@@ -1052,8 +1106,10 @@ function render(now) {
     const frame = call(ui.container, "frame", [], null);
     if (!Array.isArray(frame) || Math.abs(frame[0] - x) > 0.5 || Math.abs(frame[1] - y) > 0.5 || Math.abs(frame[2] - w) > 0.5 || Math.abs(frame[3] - h) > 0.5) {
       call(ui.container, "setFrame:", [rect], null);
+      if (ui.content) call(ui.content, "setFrame:", [[0, 0, w, h]], null);
       lastRect = rect;
     }
+    call(ui.container, "setHidden:", [false], null);
   }
   call(ui.win, "setHidden:", [false], null);
   windowVisible = true;
@@ -1110,6 +1166,7 @@ function updateDynamic(now) {
         const f = call(refs.volFill, "frame", [], [0, 0, 1, 5]);
         call(refs.volFill, "setFrame:", [[refs.volBarX || 38, f[1], Math.max(1, refs.volWidth * v), f[3]]], null);
       }
+      if (refs.volLabel) call(refs.volLabel, "setText:", [Math.round(clamp(volume.value < 0 ? 0 : volume.value, 0, 1) * 100) + "%"], null);
       if (refs.volIcon) {
         const v = clamp(volume.value < 0 ? 0 : volume.value, 0, 1);
         const sym = v <= 0.001 ? "speaker.slash.fill" : v < 0.34 ? "speaker.fill" : v < 0.67 ? "speaker.wave.1.fill" : v < 0.95 ? "speaker.wave.2.fill" : "speaker.wave.3.fill";
@@ -1268,7 +1325,10 @@ function handleEvent(event) {
       } else if (phase === 3 || phase === 4) {                // Ended / Cancelled
         if (touchState) {
           const dur = (Date.now() - touchState.started) / 1000;
-          if (phase === 3 && !touchState.moved) {
+          const dx = sx - touchState.sx, dy = sy - touchState.sy;
+          if (phase === 3 && touchState.moved && currentType === "media" && Math.abs(dx) > 45 && Math.abs(dy) < 45) {
+            if (dx < 0) mediaNext(); else mediaPrev();       // swipe left = next, right = previous
+          } else if (phase === 3 && !touchState.moved) {
             if (dur >= 0.45) {
               if (currentAct && supportsExpand(currentAct.type) && !expandedByUser) {
                 expandedByUser = true;
@@ -1288,6 +1348,25 @@ function handleEvent(event) {
 
 let firstEventLogged = false;
 let firstTouchDetail = false;
+function onHitTest(self, orig, point, event) {
+  try {
+    if (!active || !ui || !ui.win || !isOurWindow(self)) return orig(point, event);
+    const geo = cachedGeo || screenGeometry();
+    if (!geo.landscape) return null;
+    let p = point;
+    if (ui.rootView) {
+      const q = call(ui.rootView, "convertPoint:fromView:", [point, null], null);
+      if (Array.isArray(q)) p = q;
+    }
+    const x = num(p[0], 0), y = num(p[1], 0);
+    if (windowVisible && lastRect && x >= lastRect[0] && x <= lastRect[0] + lastRect[2] && y >= lastRect[1] && y <= lastRect[1] + lastRect[3]) {
+      return orig(point, event);
+    }
+    if (!windowVisible && pref("showOnTouch") && nearIslandZone(x, y, geo)) return orig(point, event);
+    return null;                                   // everything else passes through to the app/home screen
+  } catch (e) { return orig(point, event); }
+}
+
 function onSendEvent(self, orig, event) {
   if (active && (windowVisible || pref("showOnTouch"))) {
     try {
@@ -1385,6 +1464,7 @@ function installHooks() {
   if (hooksInstalled) return;
   hooksInstalled = true;
   try { if (hook("SpringBoard", "sendEvent:", onSendEvent)) hooked++; } catch (e) { log("HI: sendEvent hook error " + e); }
+  try { if (hook("UIWindow", "hitTest:withEvent:", onHitTest)) hooked++; } catch (e) { log("HI: hitTest hook error " + e); }
   try { if (hook("SBVolumeControl", "_presentVolumeHUDWithVolume:", onVolumeHUD)) hooked++; } catch (e) { log("HI: volume hook error " + e); }
   log("HI: hooks installed " + hooked);
 }
@@ -1396,8 +1476,6 @@ every(0.16, waveTick);
 log("HI: loaded " + device.model + " iOS " + device.system);
 after(0.4, () => {
   if (!active) return;
-  const g = screenGeometry();
-  if (g.landscape && pref("showOnTouch")) idleVisibleUntil = nowSec() + 2.2;
   tick();
   installHooks();
 });
