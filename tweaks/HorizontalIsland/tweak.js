@@ -83,6 +83,35 @@ function rgb(r, g, b) {
   if (!colorCache[k]) colorCache[k] = call(K("UIColor"), "colorWithRed:green:blue:alpha:", [r, g, b, 1], null);
   return colorCache[k];
 }
+function primaryColor() { return rgb(0.79, 0.82, 0.85); }     // #c9d1d9 (Syzygy)
+function secondaryColor() { return rgb(0.545, 0.58, 0.62); }  // #8b949e
+function accentColor() { return rgb(0.475, 0.753, 1.0); }     // #79c0ff
+function chargingColor() { return rgb(0.188, 0.82, 0.345); }  // #30d158
+function dangerColor() { return rgb(1.0, 0.27, 0.23); }
+
+// App icon as SpringBoard has it (same private method NetHUD/DI use); nil falls back to SF Symbols.
+const appIconCache = {};
+function appIconForBundle(bundle) {
+  if (!bundle) return null;
+  if (bundle in appIconCache) return appIconCache[bundle];
+  let img = null;
+  try { img = call(K("UIImage"), "_applicationIconImageForBundleIdentifier:format:", [bundle, 2], null); } catch (e) { img = null; }
+  appIconCache[bundle] = img || null;
+  return appIconCache[bundle];
+}
+
+// One soft haptic for expand/collapse/transport, like Syzygy.
+let hapticGen = null;
+function haptic(style) {
+  try {
+    if (!hapticGen) {
+      let gen = call(K("UIImpactFeedbackGenerator"), "alloc", [], null);
+      if (!gen) return;
+      hapticGen = call(gen, "initWithStyle:", [style === undefined ? 1 : style], gen);
+    }
+    if (hapticGen) { call(hapticGen, "prepare", [], null); call(hapticGen, "impactOccurred", [], null); }
+  } catch (e) {}
+}
 
 // ---------------------------------------------------------------------------
 // SpringBoard objects
@@ -590,6 +619,98 @@ function sampleActivities() {
   generic.active = !!generic.primary;
 }
 
+// ---- Notification banners (from DynamicIslandTweak) ----
+const notification = { active: false, title: "", message: "", icon: null, bundle: "", until: 0, hideAt: 0, token: 0 };
+
+function notifDuration() {
+  return clamp(num(pref("notifDuration"), 4), 1.5, 20);
+}
+
+function isBannerViewController(vc) {
+  let v = call(vc, "view", [], null);
+  v = v ? call(v, "superview", [], null) : null;
+  for (let i = 0; v && i < 12; i++) {
+    let n = "";
+    try { n = String(call(v, "class", [], null)); } catch (e) {}
+    if (/Banner/i.test(n)) return true;
+    if (/NotificationList|CoverSheet|LockScreen/i.test(n)) return false;
+    v = call(v, "superview", [], null);
+  }
+  let p = call(vc, "parentViewController", [], null);
+  for (let i = 0; p && i < 8; i++) {
+    let n = "";
+    try { n = String(call(p, "class", [], null)); } catch (e) {}
+    if (/Banner/i.test(n)) return true;
+    if (/NotificationList|CoverSheet|LockScreen/i.test(n)) return false;
+    p = call(p, "parentViewController", [], null);
+  }
+  return false;
+}
+
+function showNotificationFromVC(vc) {
+  if (!pref("notifications") || !isBannerViewController(vc)) return;
+  const req = call(vc, "notificationRequest", [], null);
+  if (!req) return;
+  let title = "", message = "", icon = null;
+  const bundle = textValue(call(req, "sectionIdentifier", [], ""));
+  const content = call(req, "content", [], null);
+  if (content) {
+    title = textValue(call(content, "title", [], ""));
+    message = textValue(call(content, "message", [], ""));
+    if (!message) message = textValue(call(content, "header", [], ""));
+    icon = call(content, "icon", [], null);
+  }
+  if (!title && !message) title = "Notification";
+  if (!icon) icon = appIconForBundle(bundle);
+  const now = nowSec();
+  notification.active = true;
+  notification.title = title;
+  notification.message = message;
+  notification.icon = icon;
+  notification.bundle = bundle;
+  notification.until = now + notifDuration();
+  notification.hideAt = 0;
+  notification.token++;
+  // Hide only the banner view controller's view, as DynamicIslandTweak does.
+  try {
+    const v = call(vc, "view", [], null);
+    if (v) { call(v, "setHidden:", [true], null); call(v, "setAlpha:", [0], null); }
+  } catch (e) {}
+  currentSignature = "";
+  expandedByUser = false;
+  scheduleSoon(0);
+}
+
+function onNotifWillAppear(self, orig, animated) {
+  orig();
+  if (active) { try { showNotificationFromVC(self); } catch (e) {} }
+  return undefined;
+}
+
+function onNotifWillDisappear(self, orig, animated) {
+  orig();
+  if (active && pref("notifications")) {
+    try {
+      if (notification.active && isBannerViewController(self)) {
+        notification.hideAt = nowSec() + 0.3;
+        scheduleSoon(0);
+      }
+    } catch (e) {}
+  }
+  return undefined;
+}
+
+let notifHooksInstalled = false;
+function installNotificationHooks() {
+  if (notifHooksInstalled) return;
+  const NC = K("NCNotificationShortLookViewController");
+  if (!NC) return;
+  notifHooksInstalled = true;
+  try { if (hook("NCNotificationShortLookViewController", "viewWillAppear:", onNotifWillAppear)) hooked++; } catch (e) {}
+  try { if (hook("NCNotificationShortLookViewController", "viewWillDisappear:", onNotifWillDisappear)) hooked++; } catch (e) {}
+  log("HI: notification hooks installed");
+}
+
 // ---------------------------------------------------------------------------
 // Window and views
 // ---------------------------------------------------------------------------
@@ -704,10 +825,10 @@ function hideIsland() {
 }
 
 // -- view factories --
-function addLabel(x, y, w, h, text, size, weight, alpha, align, mono) {
+function makeLabel(text, size, weight, color, align, mono, lines, breakMode) {
   const C = K("UILabel");
   let v = call(C, "alloc", [], null);
-  v = call(v, "initWithFrame:", [[x, y, w, h]], v);
+  v = call(v, "init", [], v);
   call(v, "setText:", [text == null ? "" : String(text)], null);
   const fsize = size * currentScale();
   let font = null;
@@ -715,11 +836,25 @@ function addLabel(x, y, w, h, text, size, weight, alpha, align, mono) {
   if (!font) font = call(K("UIFont"), "systemFontOfSize:weight:", [fsize, weight || 0], null);
   if (!font) font = call(K("UIFont"), "systemFontOfSize:", [fsize], null);
   if (font) call(v, "setFont:", [font], null);
-  call(v, "setTextColor:", [white(alpha === undefined ? 1 : alpha)], null);
+  call(v, "setTextColor:", [color || white(1)], null);
   call(v, "setTextAlignment:", [align === undefined ? 0 : align], null);
-  call(v, "setNumberOfLines:", [1], null);
+  call(v, "setNumberOfLines:", [lines === undefined ? 1 : lines], null);
+  if (breakMode !== undefined) call(v, "setLineBreakMode:", [breakMode], null);
   call(v, "setBackgroundColor:", [clearColor()], null);
   call(v, "setUserInteractionEnabled:", [false], null);
+  return v;
+}
+
+function addLabel(x, y, w, h, text, size, weight, alpha, align, mono, lines, breakMode) {
+  const v = makeLabel(text, size, weight, alpha !== undefined && alpha > 0.75 ? white(alpha) : primaryColor(), align, mono, lines, breakMode);
+  call(v, "setFrame:", [[x, y, w, h]], null);
+  call(ui.content || ui.container, "addSubview:", [v], null);
+  return v;
+}
+
+function addLabelColor(x, y, w, h, text, size, weight, color, align, mono, lines, breakMode) {
+  const v = makeLabel(text, size, weight, color, align, mono, lines, breakMode);
+  call(v, "setFrame:", [[x, y, w, h]], null);
   call(ui.content || ui.container, "addSubview:", [v], null);
   return v;
 }
@@ -798,6 +933,7 @@ function topOffset() {
 // ---------------------------------------------------------------------------
 function pickActivity(now) {
   if (volume.hasShown && volume.until > now && pref("volume")) return { type: "volume" };
+  if (notification.active && pref("notifications")) return { type: "notification" };
   if (media.active && pref("media")) return { type: "media" };
   if (recording.active && pref("recording")) return { type: "recording" };
   if (timerState.active) return { type: "timer" };
@@ -809,14 +945,18 @@ function pickActivity(now) {
 }
 
 function supportsExpand(type) {
-  return type === "media" || type === "timer" || type === "generic" || type === "recording" || type === "charging";
+  return type === "media" || type === "timer" || type === "generic" || type === "recording" ||
+         type === "charging" || type === "notification";
 }
 
 function activitySignature(act, expanded) {
   if (!act) return "none";
   let s = act.type + "|" + (expanded ? "1" : "0");
   if (act.type === "media") {
-    s += "|" + media.title + "|" + media.artist + "|" + media.album + "|" + media.appName + "|" + media.bundle + "|" + (media.playing ? "p" : "s") + "|" + (media.artImage ? "art" : "noart");
+    s += "|" + media.title + "|" + media.artist + "|" + media.album + "|" + media.appName + "|" + media.bundle + "|" +
+         (media.playing ? "p" : "s") + "|" + (media.artImage ? "art" : "noart");
+  } else if (act.type === "notification") {
+    s += "|" + notification.title + "|" + notification.message + "|" + notification.bundle + "|" + (notification.icon ? "icon" : "noicon");
   } else if (act.type === "timer") {
     s += "|" + timerState.title + "|" + (timerState.firing ? "f" : "r");
   } else if (act.type === "generic" && act.item) {
@@ -829,152 +969,244 @@ function sizeFor(act, expanded, S) {
   if (!act) return [0, 0];
   if (expanded) {
     switch (act.type) {
-      case "media": return [Math.round(380 * S), Math.round(172 * S)];
-      case "timer": return [Math.round(320 * S), Math.round(118 * S)];
-      case "generic": return [Math.round(320 * S), Math.round(112 * S)];
+      case "media": return [Math.round(370 * S), Math.round(178 * S)];
+      case "timer": return [Math.round(320 * S), Math.round(116 * S)];
+      case "generic": return [Math.round(320 * S), Math.round(116 * S)];
       case "recording": return [Math.round(280 * S), Math.round(100 * S)];
       case "charging": return [Math.round(280 * S), Math.round(116 * S)];
+      case "notification": return [Math.round(370 * S), Math.round(100 * S)];
     }
   }
   switch (act.type) {
     case "idle": return [Math.round(126 * S), Math.round(BASE_HEIGHT * S)];
-    case "media": return [Math.round(230 * S), Math.round(BASE_HEIGHT * S)];
-    case "timer": return [Math.round(148 * S), Math.round(BASE_HEIGHT * S)];
-    case "generic": return [Math.round(190 * S), Math.round(BASE_HEIGHT * S)];
+    case "media": return [Math.round(220 * S), Math.round(BASE_HEIGHT * S)];
+    case "timer": return [Math.round(152 * S), Math.round(BASE_HEIGHT * S)];
+    case "generic": return [Math.round(196 * S), Math.round(BASE_HEIGHT * S)];
     case "recording": return [Math.round(132 * S), Math.round(BASE_HEIGHT * S)];
     case "charging": return [Math.round(128 * S), Math.round(BASE_HEIGHT * S)];
     case "volume": return [Math.round(230 * S), Math.round(BASE_HEIGHT * S)];
+    case "notification": return [Math.round(340 * S), Math.round(44 * S)];
     default: return [Math.round(126 * S), Math.round(BASE_HEIGHT * S)];
   }
 }
 
 // ---------------------------------------------------------------------------
-// Content builders
+// Content builders (layout constants/design ported from Syzygy & DynamicIslandTweak)
 // ---------------------------------------------------------------------------
+function addWaveBars(x, centerY, barW, gap, count, minH, maxH, color) {
+  refs.wave = [];
+  for (let i = 0; i < count; i++) {
+    const bar = addView(x + i * (barW + gap), centerY - minH / 2, barW, minH, color);
+    roundView(bar, barW / 2);
+    refs.wave.push({ view: bar, x: x + i * (barW + gap), w: barW, centerY: centerY, minH: minH, maxH: maxH, i: i, phase: i * 1.73 });
+  }
+}
+
+function addMarquee(x, y, w, h, text, size, weight, color) {
+  const cont = addView(x, y, w, h, clearColor());
+  call(cont, "setClipsToBounds:", [true], null);
+  call(cont, "setUserInteractionEnabled:", [false], null);
+  const l1 = makeLabel(text, size, weight, color, 0, false, 1);
+  call(cont, "addSubview:", [l1]);
+  const m = call(l1, "sizeThatFits:", [[4000, h]], null);
+  let tw = Array.isArray(m) ? num(m[0], 0) : 0;
+  if (!(tw > 0)) tw = Math.max(1, text.length * size * 0.62 * currentScale());
+  const lh = Math.round(size * 1.4 * currentScale());
+  call(l1, "setFrame:", [[0, (h - lh) / 2, tw, lh]], null);
+  let l2 = null;
+  if (tw > w + 1) {
+    l2 = makeLabel(text, size, weight, color, 0, false, 1);
+    call(cont, "addSubview:", [l2]);
+    call(l2, "setFrame:", [[0, (h - lh) / 2, tw, lh]], null);
+  }
+  const S = currentScale();
+  refs.marquee = { cont: cont, l1: l1, l2: l2, width: w, textW: tw, lh: lh, offset: 0, last: nowSec(), gap: 28 * S, speed: 25 * S };
+  return cont;
+}
+
+function updateMarquee(now) {
+  const m = refs.marquee;
+  if (!m || !m.l1) return;
+  if (m.textW <= m.width + 1) return;
+  const dt = clamp(now - m.last, 0, 0.2);
+  m.last = now;
+  m.offset += dt * m.speed;
+  const cycle = m.textW + m.gap;
+  const pos = -(m.offset % cycle);
+  const y = (call(refs.marquee.cont, "frame", [], [0, 0, 0, 0])[3] - m.lh) / 2;
+  call(m.l1, "setFrame:", [[pos, y, m.textW, m.lh]], null);
+  if (m.l2) call(m.l2, "setFrame:", [[pos + cycle, y, m.textW, m.lh]], null);
+}
+
+function addMediaArtwork(x, y, size, radius) {
+  if (media.artImage) { addImageData(x, y, size, size, media.artImage, radius); return; }
+  const icon = appIconForBundle(media.bundle);
+  if (icon) { addImageData(x, y, size, size, icon, radius); return; }
+  const ph = addView(x, y, size, size, rgb(0.04, 0.15, 0.25));
+  roundView(ph, radius);
+  addImage(x + size * 0.22, y + size * 0.22, size * 0.56, size * 0.56, ["music.note"], 0.75);
+}
+
+function addIconImage(x, y, size, radius, image, bundle, symbols) {
+  let img = image || appIconForBundle(bundle);
+  if (img) { addImageData(x, y, size, size, img, radius); return; }
+  const ph = addView(x, y, size, size, white(0.14));
+  roundView(ph, radius);
+  addImage(x + size * 0.2, y + size * 0.2, size * 0.6, size * 0.6, symbols, 0.9);
+}
+
 function buildCompact(act, w, h, S) {
   if (act.type === "idle") return;
+
   if (act.type === "media") {
-    const iconSize = 25 * S;
-    const iy = (h - iconSize) / 2;
-    if (media.artImage) addImageData(6 * S, iy, iconSize, iconSize, media.artImage, 6 * S);
-    else addImage(9 * S, (h - 20 * S) / 2, 20 * S, 20 * S, ["music.note"], 0.95);
-    addLabel(38 * S, 0, w - 38 * S - 34 * S, h, media.title || media.appName || "", 12.2, 0.35, 0.8, 0, false);
-    refs.wave = [];
-    const barW = 2.4 * S, gap = 2.7 * S;
-    const wx = w - 10 * S - (barW * 4 + gap * 3);
-    for (let i = 0; i < 4; i++) {
-      const bar = addView(wx + i * (barW + gap), h / 2 - 3 * S, barW, 6 * S, white(0.92));
-      roundView(bar, barW / 2);
-      refs.wave.push({ view: bar, x: wx + i * (barW + gap), w: barW, h: h, i });
+    const artS = 25 * S, ay = (h - artS) / 2;
+    addMediaArtwork(6 * S, ay, artS, 6 * S);
+    const waveW = 18 * S;
+    const mx = 6 * S + artS + 6 * S;
+    const mw = w - mx - waveW - 6 * S - 5 * S;
+    if (mw > 4) {
+      let text = media.title || media.appName || "Now Playing";
+      if (media.artist && media.artist !== media.appName) text += " — " + media.artist;
+      addMarquee(mx, 0, mw, h, text, 13, 0.25, primaryColor());
     }
+    addWaveBars(w - 6 * S - waveW, h / 2, 3 * S, 2 * S, 4, 6 * S, 16 * S, accentColor());
     return;
   }
+
   if (act.type === "timer") {
     addImage(12 * S, (h - 19 * S) / 2, 19 * S, 19 * S, ["timer"], 0.95);
-    refs.timeLabel = addLabel(37 * S, 0, w - 46 * S, h, formatTime(timerRemaining(nowSec())), 15, 0.45, 1, 0, true);
+    refs.timeLabel = addLabelColor(37 * S, 0, w - 46 * S, h, formatTime(timerRemaining(nowSec())), 15, 0.45, white(1), 0, true);
     return;
   }
+
   if (act.type === "generic" && act.item) {
-    addImage(12 * S, (h - 19 * S) / 2, 19 * S, 19 * S, [act.item.symbol, "app.badge.fill"], 0.95);
-    addLabel(37 * S, 0, w - 46 * S, h, act.item.title, 13, 0.45, 0.95, 0, false);
+    const iy = (h - 24 * S) / 2;
+    addIconImage(7 * S, iy, 24 * S, 6 * S, null, act.item.bundle, [act.item.symbol, "app.badge.fill"]);
+    addLabelColor(37 * S, 0, w - 45 * S, h, act.item.title, 13.5, 0.45, primaryColor(), 0, false);
     return;
   }
+
   if (act.type === "recording") {
     const dot = 8 * S;
-    const d = addView(14 * S, (h - dot) / 2, dot, dot, rgb(1, 0.22, 0.2));
+    const d = addView(14 * S, (h - dot) / 2, dot, dot, dangerColor());
     roundView(d, dot / 2);
-    refs.timeLabel = addLabel(30 * S, 0, w - 38 * S, h, formatTime(nowSec() - (recording.since || nowSec())), 14, 0.45, 1, 0, true);
+    refs.pulseView = d;
+    refs.timeLabel = addLabelColor(30 * S, 0, w - 38 * S, h, formatTime(nowSec() - (recording.since || nowSec())), 14, 0.45, white(1), 0, true);
     return;
   }
+
   if (act.type === "charging") {
-    refs.chargeIcon = addImage(11 * S, (h - 22 * S) / 2, 22 * S, 22 * S, [batterySymbol(), "battery.100.bolt", "bolt.fill"], 1);
-    if (refs.chargeIcon) call(refs.chargeIcon, "setTintColor:", [rgb(0.23, 0.86, 0.44)], null);
-    refs.chargeLabel = addLabel(37 * S, 0, w - 45 * S, h, Math.round(battery.level * 100) + "%", 14.5, 0.45, 1, 0, true);
+    const pct = Math.round(battery.level * 100) + "%";
+    refs.chargeIcon = addImage(w / 2 - 32 * S, (h - 14 * S) / 2, 15 * S, 14 * S, ["bolt.fill"], 1);
+    if (refs.chargeIcon) call(refs.chargeIcon, "setTintColor:", [chargingColor()], null);
+    refs.chargeLabel = addLabelColor(w / 2 - 13 * S, 0, 54 * S, h, pct, 13.5, 0.5, chargingColor(), 0, true);
     return;
   }
+
   if (act.type === "volume") {
     const v = volume.value < 0 ? 0 : volume.value;
     const sym = v <= 0.001 ? ["speaker.slash.fill"] : v < 0.34 ? ["speaker.fill"] : v < 0.67 ? ["speaker.wave.1.fill"] : v < 0.95 ? ["speaker.wave.2.fill"] : ["speaker.wave.3.fill"];
-    refs.volIcon = addImage(11 * S, (h - 18 * S) / 2, 20 * S, 18 * S, sym, 1);
-    const bx = 38 * S, bw = w - 90 * S, bh = 5 * S, by = (h - bh) / 2;
-    addView(bx, by, bw, bh, white(0.25));
+    refs.volIcon = addImage(14 * S, (h - 18 * S) / 2, 20 * S, 18 * S, sym, 1);
+    const bx = 42 * S, bw = w - 42 * S - 62 * S, bh = 4 * S, by = (h - bh) / 2;
+    addView(bx, by, bw, bh, white(0.22));
     refs.volWidth = bw;
     refs.volFill = addView(bx, by, Math.max(1, bw * v), bh, white(0.95));
     roundView(refs.volFill, bh / 2);
     refs.volBarX = bx;
-    refs.volLabel = addLabel(w - 48 * S, 0, 38 * S, h, Math.round(v * 100) + "%", 12, 0.45, 1, 2, true);
+    refs.volLabel = addLabelColor(w - 56 * S, 0, 44 * S, h, Math.round(v * 100) + "%", 12, 0.45, white(1), 2, true);
+    return;
+  }
+
+  if (act.type === "notification") {
+    const iconS = 28 * S, iy = (h - iconS) / 2;
+    addIconImage(10 * S, iy, iconS, 6 * S, notification.icon, notification.bundle, ["bell.fill", "app.badge.fill"]);
+    const tx = 10 * S + iconS + 8 * S;
+    const tw = w - tx - 12 * S;
+    const titleH = 17 * S, msgH = 15 * S, gap = 1 * S;
+    const startY = (h - (titleH + gap + msgH)) / 2;
+    addLabelColor(tx, startY, tw, titleH, notification.title || "Notification", 13.5, 0.45, white(1), 0, false);
+    addLabelColor(tx, startY + titleH + gap, tw, msgH, notification.message || "", 12, 0.0, secondaryColor(), 0, false);
     return;
   }
 }
 
 function buildExpanded(act, w, h, S) {
   if (act.type === "media") {
-    const artSize = 76 * S;
-    const ax = 20 * S, ay = 20 * S;
-    if (media.artImage) {
-      addImageData(ax, ay, artSize, artSize, media.artImage, 14 * S);
-    } else {
-      const ph = addView(ax, ay, artSize, artSize, white(0.13));
-      roundView(ph, 14 * S);
-      addImage(ax + artSize / 2 - 16 * S, ay + artSize / 2 - 16 * S, 32 * S, 32 * S, ["music.note"], 0.85);
-    }
-    const tx = 112 * S, tw = w - tx - 20 * S;
-    addLabel(tx, 22 * S, tw, 26 * S, media.title || "Now Playing", 18, 0.45, 1, 0, false);
-    let sub = media.artist || "";
-    if (media.album) sub += (sub ? " · " : "") + media.album;
-    if (!sub) sub = media.appName || "Now Playing";
-    addLabel(tx, 49 * S, tw, 20 * S, sub, 13.5, 0.0, 0.65, 0, false);
+    // DynamicIslandTweak's full panel layout: 64pt artwork, title/artist, waveform, progress,
+    // elapsed/remaining and a centered transport row at the bottom.
+    const artS = 64 * S;
+    addMediaArtwork(16 * S, 16 * S, artS, 10 * S);
+    const textX = 16 * S + artS + 12 * S;
+    const textW = w - textX - 60 * S;
+    addLabelColor(textX, 18 * S, textW, 24 * S, media.title || "Now Playing", 16.5, 0.45, white(1), 0, false);
+    addLabelColor(textX, 44 * S, textW, 19 * S, media.artist || media.appName || "", 13, 0.0, secondaryColor(), 0, false);
+    const barW = 4 * S, gap = 3 * S, totalBarW = 4 * barW + 3 * gap;
+    addWaveBars(w - 20 * S - totalBarW, 36 * S, barW, gap, 4, 12 * S, 24 * S, accentColor());
 
-    // Previous / play-pause / next
-    const cy = 88 * S;
-    const cx = tx + tw / 2;
-    const prevX = cx - 42 * S, playX = cx, nextX = cx + 42 * S;
-    addImage(prevX - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["backward.fill"], 0.95);
-    const playIcon = addImage(playX - 13 * S, cy - 13 * S, 26 * S, 26 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
-    addImage(nextX - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["forward.fill"], 0.95);
-    addHit(prevX - 22 * S, cy - 20 * S, 44 * S, 40 * S, mediaPrev);
-    addHit(playX - 22 * S, cy - 20 * S, 44 * S, 40 * S, mediaToggle);
-    addHit(nextX - 22 * S, cy - 20 * S, 44 * S, 40 * S, mediaNext);
-
-    // Progress bar and times
-    const px = 20 * S, pw = w - 40 * S, py = 130 * S, ph = 4 * S;
-    addView(px, py, pw, ph, white(0.25));
-    refs.progressWidth = pw;
-    refs.progressFill = addView(px, py, 1, ph, white(0.95));
+    const px = 20 * S, pw = w - 40 * S, py = 92 * S, ph = 4 * S;
+    addView(px, py, pw, ph, white(0.22));
+    refs.progressX = px; refs.progressY = py; refs.progressWidth = pw; refs.progressH = ph;
+    refs.progressFill = addView(px, py, 1, ph, accentColor());
     roundView(refs.progressFill, ph / 2);
-    refs.progressX = px;
-    refs.elapsedLabel = addLabel(px, py + 10 * S, 70 * S, 15 * S, "0:00", 11.5, 0.3, 0.55, 0, true);
-    refs.durationLabel = addLabel(w - px - 70 * S, py + 10 * S, 70 * S, 15 * S, "0:00", 11.5, 0.3, 0.55, 2, true);
+    refs.progressKnob = addView(px - 4 * S, py - 3 * S, 10 * S, 10 * S, white(1));
+    roundView(refs.progressKnob, 5 * S);
+    refs.elapsedLabel = addLabelColor(px, py + 10 * S, 60 * S, 14 * S, "0:00", 10.5, 0.3, secondaryColor(), 0, true);
+    refs.durationLabel = addLabelColor(w - px - 60 * S, py + 10 * S, 60 * S, 14 * S, "-0:00", 10.5, 0.3, secondaryColor(), 2, true);
+
+    const cy = h - 34 * S;
+    const cx = w / 2;
+    addImage(cx - 72 * S - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["backward.fill"], 0.95);
+    addImage(cx - 13 * S, cy - 13 * S, 26 * S, 26 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
+    addImage(cx + 72 * S - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["forward.fill"], 0.95);
+    addHit(cx - 72 * S - 22 * S, cy - 20 * S, 44 * S, 40 * S, () => { haptic(0); mediaPrev(); });
+    addHit(cx - 22 * S, cy - 20 * S, 44 * S, 40 * S, () => { haptic(0); mediaToggle(); });
+    addHit(cx + 72 * S - 22 * S, cy - 20 * S, 44 * S, 40 * S, () => { haptic(0); mediaNext(); });
     return;
   }
+
   if (act.type === "timer") {
     addImage(20 * S, 20 * S, 28 * S, 28 * S, ["timer"], 0.95);
-    addLabel(58 * S, 18 * S, w - 78 * S, 22 * S, timerState.title || "Timer", 15.5, 0.45, 0.95, 0, false);
-    addLabel(58 * S, 42 * S, w - 78 * S, 18 * S, timerState.firing ? "Timer Done" : "Timer", 12.5, 0.0, 0.55, 0, false);
-    refs.timeLabel = addLabel(18 * S, 60 * S, w - 36 * S, 44 * S, formatTime(timerRemaining(nowSec())), 34, 0.5, 1, 1, true);
+    addLabelColor(58 * S, 18 * S, w - 78 * S, 22 * S, timerState.title || "Timer", 15.5, 0.45, white(1), 0, false);
+    addLabelColor(58 * S, 42 * S, w - 78 * S, 18 * S, timerState.firing ? "Timer Done" : "Timer", 12.5, 0.0, secondaryColor(), 0, false);
+    refs.timeLabel = addLabelColor(18 * S, 60 * S, w - 36 * S, 44 * S, formatTime(timerRemaining(nowSec())), 34, 0.5, white(1), 1, true);
     return;
   }
+
   if (act.type === "generic" && act.item) {
-    addImage(22 * S, 26 * S, 34 * S, 34 * S, [act.item.symbol, "app.badge.fill"], 0.95);
-    addLabel(70 * S, 24 * S, w - 90 * S, 26 * S, act.item.title, 17, 0.45, 1, 0, false);
-    addLabel(70 * S, 50 * S, w - 90 * S, 20 * S, act.item.subtitle, 13, 0.0, 0.6, 0, false);
-    const line = addView(70 * S, 76 * S, w - 110 * S, 3 * S, white(0.2));
+    addIconImage(20 * S, 22 * S, 40 * S, 9 * S, null, act.item.bundle, [act.item.symbol, "app.badge.fill"]);
+    addLabelColor(74 * S, 24 * S, w - 94 * S, 24 * S, act.item.title, 17, 0.45, white(1), 0, false);
+    addLabelColor(74 * S, 50 * S, w - 94 * S, 18 * S, act.item.subtitle, 13, 0.0, secondaryColor(), 0, false);
+    const line = addView(74 * S, 78 * S, w - 110 * S, 3 * S, white(0.16));
     roundView(line, 1.5 * S);
     return;
   }
+
   if (act.type === "recording") {
     const dot = 10 * S;
-    const d = addView(22 * S, 23 * S, dot, dot, rgb(1, 0.22, 0.2));
+    const d = addView(22 * S, 23 * S, dot, dot, dangerColor());
     roundView(d, dot / 2);
-    addLabel(42 * S, 16 * S, w - 62 * S, 24 * S, "Screen Recording", 16.5, 0.45, 0.95, 0, false);
-    refs.timeLabel = addLabel(42 * S, 42 * S, w - 62 * S, 30 * S, formatTime(nowSec() - (recording.since || nowSec())), 23, 0.5, 1, 0, true);
+    refs.pulseView = d;
+    addLabelColor(42 * S, 16 * S, w - 62 * S, 24 * S, "Screen Recording", 16.5, 0.45, white(1), 0, false);
+    refs.timeLabel = addLabelColor(42 * S, 42 * S, w - 62 * S, 30 * S, formatTime(nowSec() - (recording.since || nowSec())), 23, 0.5, white(1), 0, true);
     return;
   }
+
   if (act.type === "charging") {
-    refs.chargeIcon = addImage(22 * S, 28 * S, 48 * S, 48 * S, [batterySymbol(), "battery.100.bolt", "bolt.fill"], 1);
-    if (refs.chargeIcon) call(refs.chargeIcon, "setTintColor:", [rgb(0.23, 0.86, 0.44)], null);
-    addLabel(86 * S, 22 * S, w - 106 * S, 22 * S, battery.state === 3 ? "Battery Full" : "Charging", 16.5, 0.45, 0.95, 0, false);
-    refs.chargeLabel = addLabel(86 * S, 46 * S, w - 106 * S, 38 * S, Math.round(battery.level * 100) + "%", 30, 0.55, 1, 0, true);
+    const full = battery.state === 3;
+    refs.chargeIcon = addImage(w / 2 - 62 * S, 38 * S, 34 * S, 34 * S, ["bolt.fill"], 1);
+    if (refs.chargeIcon) call(refs.chargeIcon, "setTintColor:", [chargingColor()], null);
+    refs.chargeLabel = addLabelColor(w / 2 - 22 * S, 34 * S, 110 * S, 42 * S, Math.round(battery.level * 100) + "%", 32, 0.6, chargingColor(), 0, true);
+    addLabelColor(0, 82 * S, w, 20 * S, full ? "Battery Full" : "Charging", 12.5, 0.0, secondaryColor(), 1, false);
+    return;
+  }
+
+  if (act.type === "notification") {
+    const iconS = 38 * S;
+    addIconImage(16 * S, 18 * S, iconS, 9 * S, notification.icon, notification.bundle, ["bell.fill", "app.badge.fill"]);
+    const tx = 16 * S + iconS + 12 * S;
+    const tw = w - tx - 18 * S;
+    addLabelColor(tx, 14 * S, tw, 20 * S, notification.title || "Notification", 15.5, 0.45, white(1), 0, false);
+    addLabelColor(tx, 36 * S, tw, 46 * S, notification.message || "", 13, 0.0, secondaryColor(), 0, false, 2, 0);
     return;
   }
 }
@@ -1049,6 +1281,7 @@ function fadeInContent() {
     }
   } catch (e) {}
 }
+
 function render(now) {
   const geo = screenGeometry();
   cachedGeo = geo;
@@ -1085,14 +1318,17 @@ function render(now) {
   const needsRebuild = (sig !== currentSignature) || !lastRect || lastRect[2] !== w || lastRect[3] !== h;
   if (needsRebuild) {
     const oldRect = lastRect;
-    const radius = expanded ? Math.round(Math.min(36 * S, h * 0.32)) : Math.round(h / 2);
+    const radius = expanded ? Math.round(Math.min(34 * S, h * 0.30)) : Math.round(h / 2);
     clearContent();
     call(ui.container, "setHidden:", [false], null);
     call(ui.container, "setFrame:", [rect], null);
     call(ui.container, "setBackgroundColor:", [black(1)], null);
     call(ui.container, "setClipsToBounds:", [true], null);
     const clayer = call(ui.container, "layer", [], null);
-    if (clayer) call(clayer, "setCornerRadius:", [radius], null);
+    if (clayer) {
+      call(clayer, "setCornerRadius:", [radius], null);
+      call(clayer, "setCornerCurve:", ["continuous"], null);
+    }
     if (ui.content) call(ui.content, "setFrame:", [[0, 0, w, h]], null);
     if (expanded) buildExpanded(act, w, h, S);
     else buildCompact(act, w, h, S);
@@ -1129,11 +1365,18 @@ function updateDynamic(now) {
       const elapsed = mediaElapsed(now);
       const dur = media.duration || 0;
       if (refs.elapsedLabel) call(refs.elapsedLabel, "setText:", [formatTime(elapsed)], null);
-      if (refs.durationLabel) call(refs.durationLabel, "setText:", [formatTime(dur)], null);
+      if (refs.durationLabel) {
+        const rem = dur > 0 ? Math.max(0, dur - elapsed) : 0;
+        call(refs.durationLabel, "setText:", ["-" + formatTime(rem)], null);
+      }
       if (refs.progressFill && refs.progressWidth) {
-        const fw = dur > 0 ? Math.max(1, refs.progressWidth * clamp(elapsed / dur, 0, 1)) : 1;
+        const p = dur > 0 ? clamp(elapsed / dur, 0, 1) : 0;
+        const fw = Math.max(1, refs.progressWidth * p);
         const f = call(refs.progressFill, "frame", [], [0, 0, 1, 4]);
         call(refs.progressFill, "setFrame:", [[refs.progressX || 20, f[1], fw, f[3]]], null);
+        if (refs.progressKnob) {
+          call(refs.progressKnob, "setFrame:", [[(refs.progressX || 20) + fw - 5 * currentScale(), (refs.progressY || 92) - 3 * currentScale(), 10 * currentScale(), 10 * currentScale()]], null);
+        }
       }
       updateWave(now);
       return;
@@ -1151,13 +1394,6 @@ function updateDynamic(now) {
     }
     if (currentType === "charging") {
       if (refs.chargeLabel) call(refs.chargeLabel, "setText:", [Math.round(battery.level * 100) + "%"], null);
-      if (refs.chargeIcon) {
-        const sym = batterySymbol();
-        if (refs.chargeSymbol !== sym) {
-          const img = symbolImage([sym, "battery.100.bolt", "bolt.fill"]);
-          if (img) { call(refs.chargeIcon, "setImage:", [img], null); refs.chargeSymbol = sym; }
-        }
-      }
       return;
     }
     if (currentType === "volume") {
@@ -1180,18 +1416,21 @@ function updateDynamic(now) {
 }
 
 function updateWave(now) {
-  if (!refs.wave || !refs.wave.length) return;
-  const t = now;
-  for (const bar of refs.wave) {
-    let height;
-    if (media.playing) {
-      const v = 0.5 + 0.5 * Math.sin(t * 7.0 + bar.i * 1.9 + Math.sin(t * 3.1 + bar.i) * 0.8);
-      height = (4 + v * 12) * currentScale();
-    } else {
-      height = (4 + (bar.i % 2) * 3) * currentScale();
+  if (refs.wave && refs.wave.length) {
+    for (const bar of refs.wave) {
+      const v = media.playing
+        ? 0.5 + 0.5 * Math.sin(now * 7.4 + bar.phase + Math.sin(now * 3.2 + bar.i) * 0.9)
+        : 0.28 + 0.12 * (bar.i % 2);
+      const hh = bar.minH + (bar.maxH - bar.minH) * v;
+      call(bar.view, "setFrame:", [[bar.x, bar.centerY - hh / 2, bar.w, hh]], null);
     }
-    const hh = Math.min(height, bar.h - 6);
-    call(bar.view, "setFrame:", [[bar.x, (bar.h - hh) / 2, bar.w, hh]], null);
+  }
+  updateMarquee(now);
+  if (refs.pulseView) {
+    try {
+      const t = 0.55 + 0.45 * Math.sin(now * 5.0);
+      call(refs.pulseView, "setAlpha:", [t], null);
+    } catch (e) {}
   }
 }
 
@@ -1256,12 +1495,14 @@ function handleTap(lx, ly) {
         return;
       }
     }
+    haptic(0);
     expandedByUser = false;
     currentSignature = "";
     scheduleSoon(0);
     return;
   }
   if (supportsExpand(currentAct.type)) {
+    haptic(0);
     expandedByUser = true;
     currentSignature = "";
     scheduleSoon(0);
@@ -1316,6 +1557,7 @@ function handleEvent(event) {
           const dx = sx - touchState.sx, dy = sy - touchState.sy;
           if (Math.abs(dx) > 12 || Math.abs(dy) > 12) touchState.moved = true;
           if (expandedByUser && dy < -28 && Math.abs(dx) < 80) {
+            haptic(0);
             expandedByUser = false;
             currentSignature = "";
             touchState = null;
@@ -1326,11 +1568,20 @@ function handleEvent(event) {
         if (touchState) {
           const dur = (Date.now() - touchState.started) / 1000;
           const dx = sx - touchState.sx, dy = sy - touchState.sy;
-          if (phase === 3 && touchState.moved && currentType === "media" && Math.abs(dx) > 45 && Math.abs(dy) < 45) {
+          if (phase === 3 && touchState.moved && currentType === "notification" && (dx < -40 || dy < -28)) {
+            haptic(0);
+            notification.active = false;
+            notification.hideAt = 0;
+            expandedByUser = false;
+            currentSignature = "";
+            scheduleSoon(0);
+          } else if (phase === 3 && touchState.moved && currentType === "media" && Math.abs(dx) > 45 && Math.abs(dy) < 45) {
+            haptic(0);
             if (dx < 0) mediaNext(); else mediaPrev();       // swipe left = next, right = previous
           } else if (phase === 3 && !touchState.moved) {
             if (dur >= 0.45) {
               if (currentAct && supportsExpand(currentAct.type) && !expandedByUser) {
+                haptic(1);
                 expandedByUser = true;
                 currentSignature = "";
                 scheduleSoon(0);
@@ -1393,6 +1644,7 @@ function scheduleSoon(ms) {
 
 function onPrefsChanged() {
   currentSignature = "";
+  if (pref("notifications")) installNotificationHooks();
   if (ui && ui.win) call(ui.win, "setHidden:", [true], null);
   lastRect = null;
   scheduleSoon(0);
@@ -1433,6 +1685,13 @@ function tick() {
     if (firstTick) log("HI: sampled timer active=" + timerState.active);
     sampleActivities();
     if (firstTick) log("HI: sampled activities primary=" + (generic.primary ? generic.primary.title : "-"));
+    if (notification.active) {
+      if ((notification.hideAt && now >= notification.hideAt) || (notification.until && now >= notification.until)) {
+        notification.active = false;
+        notification.hideAt = 0;
+        currentSignature = "";
+      }
+    }
     // Expire idle visibility and volume state naturally; render decides what to show.
     if (idleVisibleUntil && now > idleVisibleUntil && (!currentAct || currentAct.type === "idle")) {
       idleVisibleUntil = 0;
@@ -1466,6 +1725,7 @@ function installHooks() {
   try { if (hook("SpringBoard", "sendEvent:", onSendEvent)) hooked++; } catch (e) { log("HI: sendEvent hook error " + e); }
   try { if (hook("UIWindow", "hitTest:withEvent:", onHitTest)) hooked++; } catch (e) { log("HI: hitTest hook error " + e); }
   try { if (hook("SBVolumeControl", "_presentVolumeHUDWithVolume:", onVolumeHUD)) hooked++; } catch (e) { log("HI: volume hook error " + e); }
+  if (pref("notifications")) installNotificationHooks();
   log("HI: hooks installed " + hooked);
 }
 

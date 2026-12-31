@@ -10,26 +10,31 @@ A jinsb tweak source. Add this address in the app's **Sources** tab:
 
 ### Horizontal Island
 
-A horizontal Dynamic Island for **iPad in landscape**, centered at the top of the screen.
+A horizontal Dynamic Island for **iPad in landscape**, centered at the top of the screen. Its overlay
+and interaction model are a JavaScript port of the MIT-licensed **Syzygy** and **DynamicIslandTweak**
+projects, adapted for iPad.
 
-- Black pill at the top center, shown while there is an active activity.
-- With no activity, the pill appears when you touch the top center and hides again after a moment.
-- Tap or long-press an activity pill to expand it; tap it again (or swipe up) to collapse it.
-- Touches outside the island pass through to the Home Screen or app underneath; touches on the
-  pill/card are captured even over apps. The compact Now Playing pill supports swipe left/right
-  for next/previous track.
-- **Now Playing:** artwork, title, artist/album, progress bar and times, previous / play-pause / next,
-  and an animated waveform.
-- **Timers:** Clock's running timer appears as a Live Activity pill/card. An optional experimental
-  countdown mode (**Clock timer countdown**) reads MobileTimer; it is off by default because that
-  cross-process timer call is not safe on every build.
-- **Live Activities:** scheduled apps' ActivityKit items as a clean compact pill and expanded card with
-  the app name and a matching SF Symbol (calls, maps, delivery, hotspot, AirDrop, and so on).
-- **Charging and battery:** a brief native-style charging animation with bolt and percentage on plug-in.
-- **Volume HUD:** replaces the system volume HUD with a compact speaker, bar and percentage in the island.
-- **Screen recording:** red dot and elapsed time in the island.
-- Settings are in **Tweaks → Horizontal Island** after installing: per-feature switches, scale, top
-  offset, and whether to replace the stock volume HUD.
+- Black pill at the top center; hidden until there is an activity or you touch the top center.
+- Touches outside the island pass through to the Home Screen or app underneath; the island and its
+  top-center touch hotspot capture touches even over apps.
+- Tap or long-press to expand, tap again or swipe up to collapse; spring morph animations and
+  lightweight haptics.
+- **Now Playing:** artwork (or app icon fallback), scrolling title/artist marquee, animated 4-bar
+  waveform, and an expanded full player with 64pt artwork, title/artist, progress bar with
+  elapsed/remaining, and large previous / play-pause / next controls. Swipe left/right on the media
+  card for next/previous track.
+- **Notifications:** banner notifications are mirrored in the island with the app icon, title and
+  message; tap to expand to two lines, swipe up/left or wait for the timeout to dismiss. Can be
+  disabled in settings.
+- **Live Activities:** ActivityKit items show the real app icon where available, app name and a
+  clean expanded card.
+- **Timers:** Clock's running timer with a live countdown (optional experimental MobileTimer mode;
+  otherwise it appears as a Live Activity card).
+- **Charging:** native-style green bolt + percentage animation for a few seconds on plug-in.
+- **Volume HUD:** speaker icon, bar and percentage; replaces the stock volume HUD.
+- **Screen recording:** pulsing red dot and elapsed time.
+- Settings: per-feature switches (media, notifications, notifications duration, Live Activities,
+  charging, volume, replace stock HUD, recording), scale, top offset, optional Clock timer countdown.
 
 Only shown in landscape; in portrait the window hides itself. Built for iPad Air M4 (iPad16,8) on
 iPadOS 27.0.1.
@@ -37,11 +42,12 @@ iPadOS 27.0.1.
 #### Limits of the jinsb script runtime
 
 A source tweak runs as JavaScript in SpringBoard. The island is our own window, so Now Playing,
-timers, charging, volume, screen recording and Live Activity presence are mirrored by the tweak.
-Real WidgetKit/SwiftUI Live Activity views from each app cannot be re-rendered from JavaScript, so
-an app Live Activity shows the app name/icon and a compact card rather than the app's own layout.
-The native Dynamic Island itself is gated by the device tree (`island-notch-location`), not just
-MobileGestalt, so it cannot simply be switched on from a script tweak.
+timers, charging, volume, screen recording, notification banners and Live Activity presence are
+mirrored by the tweak. Real WidgetKit/SwiftUI Live Activity views from each app cannot be re-rendered
+from JavaScript, so an app Live Activity shows the app name/icon and a compact card rather than the
+app's own layout. The native Dynamic Island itself is gated by the device tree
+(`island-notch-location`), not just MobileGestalt, so it cannot simply be switched on from a script
+tweak.
 
 ## Credits
 

@@ -1,10 +1,10 @@
 {
   "id": "com.hazerbvisor.horizontalisland",
   "name": "Horizontal Island",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "author": "hazerbvisor",
   "section": "Home Screen",
-  "description": "A horizontal Dynamic Island for iPad in landscape, at the top center: Now Playing with controls and swipe gestures, timers, Live Activities, charging, volume HUD and screen recording. The pill appears when there is an active activity or when you touch the top center; touches outside the island pass through to apps. Tap or long-press to expand, tap again or swipe up to collapse.",
+  "description": "A horizontal Dynamic Island for iPad in landscape, at the top center. Ported from the open-source Syzygy and DynamicIslandTweak designs: Now Playing marquee/artwork/waveform/full player, notifications, Live Activities, timers, charging, volume HUD and screen recording. Touches outside the island pass through to apps; tap or long-press to expand, swipe up/tap to collapse, swipe left/right on music for tracks.",
   "prefs": [
     {
       "key": "showOnTouch",
@@ -17,6 +17,21 @@
       "title": "Now Playing",
       "kind": "switch",
       "default": true
+    },
+    {
+      "key": "notifications",
+      "title": "Notification banners in the island",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "notifDuration",
+      "title": "Notification display time (s)",
+      "kind": "slider",
+      "default": 4,
+      "min": 2,
+      "max": 10,
+      "step": 1
     },
     {
       "key": "activities",
