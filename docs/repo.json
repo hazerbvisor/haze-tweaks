@@ -5,12 +5,12 @@
   {
    "id": "com.hazerbvisor.horizontalisland",
    "name": "Horizontal Island",
-   "version": "1.0.1",
+   "version": "1.0.2",
    "author": "hazerbvisor",
    "description": "A horizontal Dynamic Island for iPad in landscape, at the top center: Now Playing, timers, Live Activities, charging, volume, screen recording, and more. The black pill appears when you touch the top center or when there is an active activity. Tap the pill to expand it; tap or swipe up to collapse it.",
    "section": "Home Screen",
-   "file": "packages/com.hazerbvisor.horizontalisland-1.0.1.json",
-   "sha256": "548a1d32c23288bec2d1734dca4a5616a0b74d6ed4c0858bbd7f25aa64aeae11",
+   "file": "packages/com.hazerbvisor.horizontalisland-1.0.2.json",
+   "sha256": "732cff77317211acb21cf615b26605e20478d5c683db24b8705899aec8dabaf1",
    "icon": "icons/com.hazerbvisor.horizontalisland.png"
   }
  ],

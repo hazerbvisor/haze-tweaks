@@ -150,15 +150,26 @@ function screenGeometry() {
   const b = call(screen, "bounds", [], null);
   if (Array.isArray(b) && b.length >= 4) { W = num(b[2], W); H = num(b[3], H); }
   const scene = activeScene();
-  let orientation = 0;
-  if (scene) orientation = num(call(scene, "interfaceOrientation", [], 0), 0);
+  let sceneOrientation = 0;
+  if (scene) sceneOrientation = num(call(scene, "interfaceOrientation", [], 0), 0);
+  const app = sbApp();
+  let sbOrientation = 0;
+  if (app) sbOrientation = num(call(app, "activeInterfaceOrientation", [], 0), 0);
+  let deviceOrientation = 0;
+  const dev = call(K("UIDevice"), "currentDevice", [], null);
+  if (dev) deviceOrientation = num(call(dev, "orientation", [], 0), 0);
   // UIInterfaceOrientation: 1 portrait, 2 portrait upside down, 3 landscape right, 4 landscape left.
-  // Either the screen bounds or the active window scene saying landscape is enough: some SpringBoard
-  // builds report UIScreen.bounds in portrait while the scene has already turned (and vice versa).
-  let landscape = (orientation === 3 || orientation === 4) || (W > H);
+  // UIDeviceOrientation: 1 portrait, 2 upside down, 3 landscape left, 4 landscape right, 5 face up, 6 face down.
+  let orientation = (sceneOrientation >= 1 && sceneOrientation <= 4) ? sceneOrientation
+    : ((sbOrientation >= 1 && sbOrientation <= 4) ? sbOrientation : 0);
+  let landscape;
+  if (W > H) landscape = true;
+  else if (orientation === 3 || orientation === 4) landscape = true;
+  else if (orientation === 1 || orientation === 2) landscape = false;
+  else landscape = deviceOrientation === 3 || deviceOrientation === 4;
   // Some SpringBoard builds report UIScreen.bounds in portrait even while the scene is landscape.
   if (landscape && W < H) { const t = W; W = H; H = t; }
-  return { W, H, landscape, orientation };
+  return { W, H, landscape, orientation, sceneOrientation, sbOrientation, deviceOrientation };
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +582,7 @@ let idleVisibleUntil = 0;
 let lastRenderAt = 0;
 let cachedGeo = null;
 let windowVisible = false;
+let firstShownLogged = false;
 let sceneTries = 0;
 let sceneMissingLogged = false;
 
@@ -589,7 +601,7 @@ function createUI() {
   const containerC = K("UIView");
   let container = call(containerC, "alloc", [], null);
   container = call(container, "initWithFrame:", [[0, 0, 10, 10]], container);
-  call(win, "setWindowLevel:", [1500], null);
+  call(win, "setWindowLevel:", [100000000.0], null);
   call(win, "setBackgroundColor:", [clearColor()], null);
   call(win, "setOpaque:", [false], null);
   call(win, "setTag:", [TAG], null);
@@ -1007,6 +1019,10 @@ function render(now) {
   }
   call(ui.win, "setHidden:", [false], null);
   windowVisible = true;
+  if (!firstShownLogged) {
+    firstShownLogged = true;
+    log("HI: island shown type=" + act.type + " rect=" + rect.join(","));
+  }
   currentAct = act;
   lastRenderAt = now;
   updateDynamic(now);
@@ -1307,7 +1323,7 @@ function tick() {
     render(now);
     if (firstTick) {
       firstTick = false;
-      log("HI: first render ok " + (cachedGeo ? cachedGeo.W + "x" + cachedGeo.H + " landscape=" + cachedGeo.landscape : "nogeo") + " type=" + currentType);
+      log("HI: first render ok " + (cachedGeo ? cachedGeo.W + "x" + cachedGeo.H + " landscape=" + cachedGeo.landscape + " orient=" + cachedGeo.orientation + " scene=" + cachedGeo.sceneOrientation + " sb=" + cachedGeo.sbOrientation + " dev=" + cachedGeo.deviceOrientation : "nogeo") + " type=" + currentType);
     }
   } catch (e) {
     if (tickErrorLogs++ < 5) log("HI: tick error " + e);
@@ -1341,6 +1357,8 @@ every(0.16, waveTick);
 log("HI: loaded " + device.model + " iOS " + device.system);
 after(0.4, () => {
   if (!active) return;
+  const g = screenGeometry();
+  if (g.landscape && pref("showOnTouch")) idleVisibleUntil = nowSec() + 2.2;
   tick();
   installHooks();
 });
