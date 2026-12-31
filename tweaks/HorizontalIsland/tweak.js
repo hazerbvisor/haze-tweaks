@@ -97,21 +97,19 @@ function sbApp() {
 }
 
 let cachedScene = null;
+let cachedSceneRole = "";
 function usableScene(s) {
   if (!s) return false;
   const wins = call(s, "windows", [], null);
   return Array.isArray(wins);
 }
 
+// SpringBoard has more than one window scene (its interface, the Dynamic Island/curtain, ...).
+// Use the foreground application scene, whose root view turns with the interface (as NetHUD does).
 function activeScene() {
   if (cachedScene) return cachedScene;
   const app = sbApp();
   if (app) {
-    const manager = call(app, "windowSceneManager", [], null);
-    if (manager) {
-      const scene = call(manager, "activeDisplayWindowScene", [], null);
-      if (usableScene(scene)) { cachedScene = scene; return scene; }
-    }
     const scenes = call(app, "connectedScenes", [], null);
     if (scenes) {
       let arr = call(scenes, "allObjects", [], null);
@@ -119,13 +117,23 @@ function activeScene() {
         const one = call(scenes, "anyObject", [], null);
         arr = one ? [one] : [];
       }
-      let first = null;
+      let best = null, bestScore = -1, bestRole = "";
       for (const s of arr) {
         if (!usableScene(s)) continue;
-        if (bool(call(s, "isMainDisplayWindowScene", [], false), false)) { cachedScene = s; return s; }
-        if (!first) first = s;
+        const session = call(s, "session", [], null);
+        const role = session ? textValue(call(session, "role", [], "")) : "";
+        const state = num(call(s, "activationState", [], 0), 0);
+        // UISceneActivationStateForegroundActive is 0, ForegroundInactive 1, Background 2.
+        let score = (role === "UIWindowSceneSessionRoleApplication" ? 4 : 0) + (state === 0 ? 2 : 0) +
+          (bool(call(s, "isMainDisplayWindowScene", [], false), false) ? 1 : 0);
+        if (score > bestScore) { bestScore = score; best = s; bestRole = role; }
       }
-      if (first) { cachedScene = first; return first; }
+      if (best) { cachedScene = best; cachedSceneRole = bestRole; return best; }
+    }
+    const manager = call(app, "windowSceneManager", [], null);
+    if (manager) {
+      const scene = call(manager, "activeDisplayWindowScene", [], null);
+      if (usableScene(scene)) { cachedScene = scene; return scene; }
     }
     const windows = call(app, "windows", [], null);
     if (Array.isArray(windows)) {
@@ -158,6 +166,15 @@ function screenGeometry() {
   let deviceOrientation = 0;
   const dev = call(K("UIDevice"), "currentDevice", [], null);
   if (dev) deviceOrientation = num(call(dev, "orientation", [], 0), 0);
+  // The root view of the foreground scene turns with the interface; its bounds are the host space our
+  // views live in. UIScreen.bounds in SpringBoard can stay in the fixed portrait space.
+  let haveRoot = false;
+  if (ui && ui.rootView) {
+    const rb = call(ui.rootView, "bounds", [], null);
+    if (Array.isArray(rb) && rb.length >= 4 && num(rb[2], 0) > 0 && num(rb[3], 0) > 0) {
+      W = num(rb[2], W); H = num(rb[3], H); haveRoot = true;
+    }
+  }
   // UIInterfaceOrientation: 1 portrait, 2 portrait upside down, 3 landscape right, 4 landscape left.
   // UIDeviceOrientation: 1 portrait, 2 upside down, 3 landscape left, 4 landscape right, 5 face up, 6 face down.
   let orientation = (sceneOrientation >= 1 && sceneOrientation <= 4) ? sceneOrientation
@@ -167,8 +184,8 @@ function screenGeometry() {
   else if (orientation === 3 || orientation === 4) landscape = true;
   else if (orientation === 1 || orientation === 2) landscape = false;
   else landscape = deviceOrientation === 3 || deviceOrientation === 4;
-  // Some SpringBoard builds report UIScreen.bounds in portrait even while the scene is landscape.
-  if (landscape && W < H) { const t = W; W = H; H = t; }
+  // Without a root view (before it exists) fall back to the turned screen dimensions.
+  if (!haveRoot && landscape && W < H) { const t = W; W = H; H = t; }
   return { W, H, landscape, orientation, sceneOrientation, sbOrientation, deviceOrientation };
 }
 
@@ -218,11 +235,7 @@ function numberValue(v) {
 }
 
 function mediaInfo(controller) {
-  let info = call(controller, "_nowPlayingInfo", [], null);
-  if (!info) info = call(controller, "nowPlayingInfo", [], null);
-  if (!info) info = call(controller, "valueForKey:", ["nowPlayingInfo"], null);
-  if (!info) info = call(controller, "valueForKey:", ["_nowPlayingInfo"], null);
-  return info;
+  return call(controller, "_nowPlayingInfo", [], null);
 }
 
 function extractMedia(info) {
@@ -531,11 +544,18 @@ function normaliseActivityList(raw) {
   return [];
 }
 
+function activityManager() {
+  const app = sbApp();
+  if (!app) return null;
+  let am = call(app, "valueForKey:", ["_activityManager"], null);
+  if (!am) am = call(app, "valueForKey:", ["activityManager"], null);
+  if (!am) am = call(app, "activityManager", [], null);
+  return am;
+}
+
 function sampleActivities() {
   if (!pref("activities")) { generic.active = false; generic.primary = null; generic.items = []; return; }
-  const AM = K("SBActivityManager");
-  if (!AM) { generic.active = false; generic.primary = null; generic.items = []; return; }
-  const am = call(AM, "sharedInstance", [], null);
+  const am = activityManager();
   if (!am) { generic.active = false; generic.primary = null; generic.items = []; return; }
   let raw = null;
   try { raw = call(am, "activities", [], null); } catch (e) { raw = null; }
@@ -598,21 +618,40 @@ function createUI() {
   if (!win) return false;
   const made = call(win, "initWithWindowScene:", [scene], win);
   if (made) win = made;
+  // A root view controller makes UIKit turn the content with the interface and gives us a coordinate
+  // space whose bounds are the landscape screen in landscape (NetHUD does the same).
+  const VCC = K("UIViewController");
+  let vc = call(VCC, "alloc", [], null);
+  if (vc) vc = call(vc, "init", [], vc);
+  const rootView = vc ? call(vc, "view", [], null) : null;
   const containerC = K("UIView");
   let container = call(containerC, "alloc", [], null);
   container = call(container, "initWithFrame:", [[0, 0, 10, 10]], container);
+  if (rootView) {
+    call(rootView, "setBackgroundColor:", [clearColor()], null);
+    call(rootView, "setUserInteractionEnabled:", [false], null);
+    call(win, "setRootViewController:", [vc], null);
+  }
   call(win, "setWindowLevel:", [100000000.0], null);
   call(win, "setBackgroundColor:", [clearColor()], null);
   call(win, "setOpaque:", [false], null);
   call(win, "setTag:", [TAG], null);
-  call(win, "setUserInteractionEnabled:", [true], null);
+  // Pass touches through: SpringBoard's sendEvent hook sees the touches on its own windows and maps
+  // them into our root view's coordinate space.
+  call(win, "setUserInteractionEnabled:", [false], null);
   call(win, "setHidden:", [true], null);
-  call(container, "setUserInteractionEnabled:", [true], null);
+  call(container, "setUserInteractionEnabled:", [false], null);
   call(container, "setBackgroundColor:", [black(1)], null);
   call(container, "setClipsToBounds:", [true], null);
-  call(win, "addSubview:", [container], null);
-  ui = { win, container, scene };
-  log("HI: window created");
+  const screen = call(K("UIScreen"), "mainScreen", [], null);
+  const sb = call(screen, "bounds", [], null);
+  if (Array.isArray(sb) && sb.length >= 4) call(win, "setFrame:", [sb], null);
+  else call(win, "setFrame:", [[0, 0, num(device.width, 1024), num(device.height, 768)]], null);
+  if (rootView) call(rootView, "addSubview:", [container], null);
+  else call(win, "addSubview:", [container], null);
+  call(win, "layoutIfNeeded", [], null);
+  ui = { win, container, rootView, vc, scene };
+  log("HI: window created sceneRole=" + (cachedSceneRole || "?") + " root=" + (rootView ? "yes" : "no"));
   return true;
 }
 
@@ -923,14 +962,14 @@ function buildExpanded(act, w, h, S) {
 // ---------------------------------------------------------------------------
 function animateWindowRect(oldRect, newRect, radius) {
   try {
-    if (!ui || !ui.win || !oldRect || !newRect) return;
+    if (!ui || !ui.container || !oldRect || !newRect) return;
     const ow = oldRect[2], oh = oldRect[3], nw = newRect[2], nh = newRect[3];
     if (ow <= 0 || oh <= 0 || nw <= 0 || nh <= 0) return;
     if (Math.abs(ow - nw) < 1 && Math.abs(oh - nh) < 1 && Math.abs(oldRect[0] - newRect[0]) < 1 && Math.abs(oldRect[1] - newRect[1]) < 1) return;
-    const winLayer = call(ui.win, "layer", [], null);
+    const winLayer = call(ui.container, "layer", [], null);
     if (!winLayer) return;
-    const oldCenter = [oldRect[0] + ow / 2, oldRect[1] + oh / 2];
-    const newCenter = [newRect[0] + nw / 2, newRect[1] + nh / 2];
+    const oldCenter = [ow / 2, oh / 2];
+    const newCenter = [nw / 2, nh / 2];
     const oldBounds = [0, 0, ow, oh], newBounds = [0, 0, nw, nh];
     const posAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["position"], null);
     if (posAnim) {
@@ -997,12 +1036,11 @@ function render(now) {
     const oldRect = lastRect;
     const radius = expanded ? Math.round(28 * S) : Math.round(h / 2);
     clearContent();
-    call(ui.container, "setFrame:", [[0, 0, w, h]], null);
+    call(ui.container, "setFrame:", [rect], null);
     call(ui.container, "setBackgroundColor:", [black(1)], null);
     call(ui.container, "setClipsToBounds:", [true], null);
     const clayer = call(ui.container, "layer", [], null);
     if (clayer) call(clayer, "setCornerRadius:", [radius], null);
-    call(ui.win, "setFrame:", [rect], null);
     if (expanded) buildExpanded(act, w, h, S);
     else buildCompact(act, w, h, S);
 
@@ -1011,9 +1049,9 @@ function render(now) {
     lastRadius = radius;
     currentSignature = sig;
   } else {
-    const frame = call(ui.win, "frame", [], null);
+    const frame = call(ui.container, "frame", [], null);
     if (!Array.isArray(frame) || Math.abs(frame[0] - x) > 0.5 || Math.abs(frame[1] - y) > 0.5 || Math.abs(frame[2] - w) > 0.5 || Math.abs(frame[3] - h) > 0.5) {
-      call(ui.win, "setFrame:", [rect], null);
+      call(ui.container, "setFrame:", [rect], null);
       lastRect = rect;
     }
   }
@@ -1115,15 +1153,14 @@ function touchArray(event) {
   return [];
 }
 
-function touchPoint(touch) {
-  const win = call(touch, "window", [], null);
-  const p = call(touch, "locationInWindow", [], [0, 0]);
+function touchPoint(touch, win) {
+  // UITouch has -locationInView:, not locationInWindow. Passing our root view gives the point in the
+  // same turned coordinate space the island is laid out in.
+  let p = ui && ui.rootView ? call(touch, "locationInView:", [ui.rootView], null) : null;
+  if (!Array.isArray(p)) p = call(touch, "locationInView:", [null], null);
+  if (!Array.isArray(p)) p = [0, 0];
   let sx = num(p[0], 0), sy = num(p[1], 0);
-  if (win) {
-    const f = call(win, "frame", [], [0, 0, 0, 0]);
-    sx += num(f[0], 0); sy += num(f[1], 0);
-  }
-  return { win, sx, sy, lx: num(p[0], 0), ly: num(p[1], 0) };
+  return { win, sx, sy, lx: sx, ly: sy };
 }
 
 function isOurWindow(win) {
@@ -1195,54 +1232,54 @@ function handleEvent(event) {
       if (phase === 2 || phase < 0) continue;                 // stationary / unknown
       const win = call(touch, "window", [], null);
       const ours = isOurWindow(win);
-      // Touches on other windows only matter when they begin (reveal the pill / collapse a card).
-      if (!ours && phase !== 0) continue;
-      const p = call(touch, "locationInWindow", [], [0, 0]);
-      let sx = num(p[0], 0), sy = num(p[1], 0);
-      if (win) {
-        const f = call(win, "frame", [], [0, 0, 0, 0]);
-        sx += num(f[0], 0); sy += num(f[1], 0);
+      // Touches on other windows only matter when they begin, or while a touch that began on the
+      // island is still moving/ending (our window is transparent to touches).
+      if (!ours && phase !== 0 && !touchState) continue;
+      const p = touchPoint(touch, win);
+      const sx = p.sx, sy = p.sy;
+      if (!firstTouchDetail) {
+        firstTouchDetail = true;
+        const wt = win ? num(call(win, "tag", [], -1), -1) : -1;
+        log("HI: first touch phase=" + phase + " x=" + Math.round(sx) + " y=" + Math.round(sy) + " tag=" + wt + " geo=" + (cachedGeo ? cachedGeo.W + "x" + cachedGeo.H : "?"));
       }
-      const pt = { win, sx, sy, lx: num(p[0], 0), ly: num(p[1], 0) };
-      if (ours) {
-        if (phase === 0) {                                    // UITouchPhaseBegan
-          touchState = { sx: pt.sx, sy: pt.sy, lx: pt.lx, ly: pt.ly, started: Date.now(), moved: false };
-        } else if (phase === 1) {                             // Moved
-          if (touchState) {
-            const dx = pt.sx - touchState.sx, dy = pt.sy - touchState.sy;
-            if (Math.abs(dx) > 12 || Math.abs(dy) > 12) touchState.moved = true;
-            if (expandedByUser && dy < -28 && Math.abs(dx) < 80) {
-              expandedByUser = false;
-              currentSignature = "";
-              touchState = null;
-              scheduleSoon(0);
-            }
-          }
-        } else if (phase === 3 || phase === 4) {              // Ended / Cancelled
-          if (touchState) {
-            const dur = (Date.now() - touchState.started) / 1000;
-            if (phase === 3 && !touchState.moved) {
-              if (dur >= 0.45) {
-                if (currentAct && supportsExpand(currentAct.type) && !expandedByUser) {
-                  expandedByUser = true;
-                  currentSignature = "";
-                  scheduleSoon(0);
-                }
-              } else {
-                handleTap(pt.lx, pt.ly);
-              }
-            }
-            touchState = null;
-          }
-        }
-      } else {
-        if (phase === 0) {
-          if (expandedByUser && !inIslandRect(pt.sx, pt.sy)) {
+      const pt = p;
+      if (phase === 0) {                                      // UITouchPhaseBegan
+        if (currentAct && inIslandRect(sx, sy)) {
+          touchState = { sx, sy, started: Date.now(), moved: false };
+        } else {
+          if (expandedByUser && !inIslandRect(sx, sy)) {
             expandedByUser = false;
             currentSignature = "";
             scheduleSoon(0);
           }
-          if (nearIslandZone(pt.sx, pt.sy, geo)) revealIdle(now);
+          if (nearIslandZone(sx, sy, geo)) revealIdle(now);
+        }
+      } else if (phase === 1) {                               // Moved
+        if (touchState) {
+          const dx = sx - touchState.sx, dy = sy - touchState.sy;
+          if (Math.abs(dx) > 12 || Math.abs(dy) > 12) touchState.moved = true;
+          if (expandedByUser && dy < -28 && Math.abs(dx) < 80) {
+            expandedByUser = false;
+            currentSignature = "";
+            touchState = null;
+            scheduleSoon(0);
+          }
+        }
+      } else if (phase === 3 || phase === 4) {                // Ended / Cancelled
+        if (touchState) {
+          const dur = (Date.now() - touchState.started) / 1000;
+          if (phase === 3 && !touchState.moved) {
+            if (dur >= 0.45) {
+              if (currentAct && supportsExpand(currentAct.type) && !expandedByUser) {
+                expandedByUser = true;
+                currentSignature = "";
+                scheduleSoon(0);
+              }
+            } else if (lastRect) {
+              handleTap(sx - lastRect[0], sy - lastRect[1]);
+            }
+          }
+          touchState = null;
         }
       }
     } catch (e) {}
@@ -1250,6 +1287,7 @@ function handleEvent(event) {
 }
 
 let firstEventLogged = false;
+let firstTouchDetail = false;
 function onSendEvent(self, orig, event) {
   if (active && (windowVisible || pref("showOnTouch"))) {
     try {
@@ -1323,7 +1361,8 @@ function tick() {
     render(now);
     if (firstTick) {
       firstTick = false;
-      log("HI: first render ok " + (cachedGeo ? cachedGeo.W + "x" + cachedGeo.H + " landscape=" + cachedGeo.landscape + " orient=" + cachedGeo.orientation + " scene=" + cachedGeo.sceneOrientation + " sb=" + cachedGeo.sbOrientation + " dev=" + cachedGeo.deviceOrientation : "nogeo") + " type=" + currentType);
+      const rb = ui && ui.rootView ? call(ui.rootView, "bounds", [], null) : null;
+      log("HI: first render ok " + (cachedGeo ? cachedGeo.W + "x" + cachedGeo.H + " landscape=" + cachedGeo.landscape + " orient=" + cachedGeo.orientation + " scene=" + cachedGeo.sceneOrientation + " sb=" + cachedGeo.sbOrientation + " dev=" + cachedGeo.deviceOrientation : "nogeo") + " root=" + JSON.stringify(rb) + " role=" + cachedSceneRole + " type=" + currentType);
     }
   } catch (e) {
     if (tickErrorLogs++ < 5) log("HI: tick error " + e);
