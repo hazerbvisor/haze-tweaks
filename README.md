@@ -1,0 +1,50 @@
+# Haze Tweaks
+
+A jinsb tweak source. Add this address in the app's **Sources** tab:
+
+    https://hazerbvisor.github.io/haze-tweaks/
+
+(or the raw fallback: `https://raw.githubusercontent.com/hazerbvisor/haze-tweaks/main/docs/`)
+
+## Tweaks
+
+### Horizontal Island
+
+A horizontal Dynamic Island for **iPad in landscape**, centered at the top of the screen.
+
+- Black pill at the top center, shown while there is an active activity.
+- With no activity, the pill appears when you touch the top center and hides again after a moment.
+- Tap or long-press an activity pill to expand it; tap it again (or swipe up) to collapse it.
+- **Now Playing:** artwork, title, artist/album, progress bar and times, previous / play-pause / next,
+  and an animated waveform.
+- **Timers:** Clock's running timer with a live countdown (when MobileTimer is reachable in SpringBoard).
+- **Live Activities:** scheduled apps' ActivityKit items as a clean compact pill and expanded card with
+  the app name and a matching SF Symbol (calls, maps, delivery, hotspot, AirDrop, and so on).
+- **Charging and battery:** compact percentage and expanded charging card.
+- **Volume HUD:** replaces the system volume HUD with a compact speaker and bar in the island.
+- **Screen recording:** red dot and elapsed time in the island.
+- Settings are in **Tweaks → Horizontal Island** after installing: per-feature switches, scale, top
+  offset, and whether to replace the stock volume HUD.
+
+Only shown in landscape; in portrait the window hides itself. Built for iPad Air M4 (iPad16,8) on
+iPadOS 27.0.1.
+
+#### Limits of the jinsb script runtime
+
+A source tweak runs as JavaScript in SpringBoard. The island is our own window, so Now Playing,
+timers, charging, volume, screen recording and Live Activity presence are mirrored by the tweak.
+Real WidgetKit/SwiftUI Live Activity views from each app cannot be re-rendered from JavaScript, so
+an app Live Activity shows the app name/icon and a compact card rather than the app's own layout.
+The native Dynamic Island itself is gated by the device tree (`island-notch-location`), not just
+MobileGestalt, so it cannot simply be switched on from a script tweak.
+
+## Build the source
+
+The source lives at the repository root (`source.json`, `tweaks/`, `icon.png`). The built source
+served by GitHub Pages is in `docs/`.
+
+    python3 tools/make_source.py . -o docs
+
+## Licence
+
+GPL-3.0 (`LICENSE`).

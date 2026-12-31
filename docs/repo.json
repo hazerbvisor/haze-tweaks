@@ -1,0 +1,18 @@
+{
+ "name": "Haze Tweaks",
+ "description": "Tweaks by hazerbvisor for jinsb.",
+ "packages": [
+  {
+   "id": "com.hazerbvisor.horizontalisland",
+   "name": "Horizontal Island",
+   "version": "1.0.0",
+   "author": "hazerbvisor",
+   "description": "A horizontal Dynamic Island for iPad in landscape, at the top center: Now Playing, timers, Live Activities, charging, volume, screen recording, and more. The black pill appears when you touch the top center or when there is an active activity. Tap the pill to expand it; tap or swipe up to collapse it.",
+   "section": "Home Screen",
+   "file": "packages/com.hazerbvisor.horizontalisland-1.0.0.json",
+   "sha256": "7ab455a1ff2adee0efc0672ed38d015bcb25682f586e2a7ea52028169a3439c0",
+   "icon": "icons/com.hazerbvisor.horizontalisland.png"
+  }
+ ],
+ "icon": "icon.png"
+}

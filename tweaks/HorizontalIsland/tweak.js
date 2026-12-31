@@ -1,0 +1,1286 @@
+// Horizontal Island - a horizontal Dynamic Island for iPad, in landscape, at the top center.
+//
+// Runs in SpringBoard as a jinsb script tweak. It draws a black pill in its own UIWindow above the
+// status bar and mirrors the activities an iPhone shows in its Dynamic Island:
+//   * Now Playing (artwork, title/artist, progress, previous / play-pause / next, live waveform)
+//   * Timers (Clock's running timer, when MobileTimer is reachable)
+//   * Live Activities (ActivityKit items from apps; app name, icon and a clean generic card)
+//   * Charging and battery
+//   * Volume HUD (replaces the system HUD)
+//   * Screen recording indicator
+//
+// In portrait the island is hidden. With no activity the island is hidden; touching the top center
+// reveals the black pill for a moment. With an activity it stays visible in its compact form. Tap
+// or long-press an activity pill to expand it; tap it again (or swipe up) to collapse.
+
+const TAG = 0x4849534C;              // 'HISL'
+const BASE_HEIGHT = 37;
+const POLL = 0.25;                   // seconds
+let active = true;
+
+// ---------------------------------------------------------------------------
+// Small helpers around the jinsb bridge
+// ---------------------------------------------------------------------------
+const classes = {};
+function K(name) {
+  if (!(name in classes)) {
+    try { classes[name] = cls(name); } catch (e) { classes[name] = null; }
+  }
+  return classes[name];
+}
+
+function call(obj, sel, args, fallback) {
+  if (!obj) return fallback;
+  try { return obj.call(sel, ...(args || [])); } catch (e) { return fallback; }
+}
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function num(v, fallback) { const n = Number(v); return isFinite(n) ? n : fallback; }
+function bool(v, fallback) {
+  if (v === undefined || v === null) return !!fallback;
+  return !!v;
+}
+function nowSec() { return Date.now() / 1000; }
+function verboseLog(...a) { if (pref("verbose")) log(...a); }
+
+function formatTime(seconds) {
+  if (!isFinite(seconds) || seconds < 0) seconds = 0;
+  seconds = Math.floor(seconds);
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), s = seconds % 60;
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? h + ":" + mm + ":" + ss : mm + ":" + ss;
+}
+
+// Colors are cached so ticks do not allocate new objects.
+const colorCache = {};
+function white(a) {
+  a = a === undefined ? 1 : a;
+  const k = "w" + a;
+  if (!colorCache[k]) colorCache[k] = call(K("UIColor"), "colorWithWhite:alpha:", [1, a], null);
+  return colorCache[k];
+}
+function black(a) {
+  a = a === undefined ? 1 : a;
+  const k = "b" + a;
+  if (!colorCache[k]) colorCache[k] = call(K("UIColor"), "colorWithWhite:alpha:", [0, a], null);
+  return colorCache[k];
+}
+function clearColor() {
+  if (!colorCache.clear) colorCache.clear = call(K("UIColor"), "clearColor", [], null);
+  return colorCache.clear;
+}
+function systemColor(name) {
+  if (!colorCache[name]) colorCache[name] = call(K("UIColor"), name, [], null);
+  return colorCache[name];
+}
+function rgb(r, g, b) {
+  const k = "rgb" + r + g + b;
+  if (!colorCache[k]) colorCache[k] = call(K("UIColor"), "colorWithRed:green:blue:alpha:", [r, g, b, 1], null);
+  return colorCache[k];
+}
+
+// ---------------------------------------------------------------------------
+// SpringBoard objects
+// ---------------------------------------------------------------------------
+let cachedApp = null;
+function sbApp() {
+  if (cachedApp) return cachedApp;
+  const clsName = K("SpringBoard") ? "SpringBoard" : "UIApplication";
+  const C = K(clsName);
+  if (C) cachedApp = call(C, "sharedApplication", [], null);
+  return cachedApp;
+}
+
+let cachedScene = null;
+function activeScene() {
+  if (cachedScene) return cachedScene;
+  const app = sbApp();
+  if (app) {
+    const manager = call(app, "windowSceneManager", [], null);
+    if (manager) {
+      const scene = call(manager, "activeDisplayWindowScene", [], null);
+      if (scene) { cachedScene = scene; return scene; }
+    }
+    const scenes = call(app, "connectedScenes", [], null);
+    if (scenes) {
+      const arr = call(scenes, "allObjects", [], null);
+      if (Array.isArray(arr) && arr.length) { cachedScene = arr[0]; return cachedScene; }
+      const one = call(scenes, "anyObject", [], null);
+      if (one) { cachedScene = one; return one; }
+    }
+    const windows = call(app, "windows", [], null);
+    if (Array.isArray(windows)) {
+      for (const w of windows) {
+        const s = call(w, "windowScene", [], null);
+        if (s) { cachedScene = s; return s; }
+      }
+    }
+  }
+  const iconViews = views("SBIconView");
+  if (iconViews && iconViews.length) {
+    const w = call(iconViews[0], "window", [], null);
+    const s = call(w, "windowScene", [], null);
+    if (s) { cachedScene = s; return s; }
+  }
+  return null;
+}
+
+function screenGeometry() {
+  let W = num(device.width, 1024), H = num(device.height, 768);
+  const screen = call(K("UIScreen"), "mainScreen", [], null);
+  const b = call(screen, "bounds", [], null);
+  if (Array.isArray(b) && b.length >= 4) { W = num(b[2], W); H = num(b[3], H); }
+  const scene = activeScene();
+  let orientation = 0;
+  if (scene) orientation = num(call(scene, "interfaceOrientation", [], 0), 0);
+  // UIInterfaceOrientation: 1 portrait, 2 portrait upside down, 3 landscape right, 4 landscape left.
+  // Either the screen bounds or the active window scene saying landscape is enough: some SpringBoard
+  // builds report UIScreen.bounds in portrait while the scene has already turned (and vice versa).
+  let landscape = (orientation === 3 || orientation === 4) || (W > H);
+  // Some SpringBoard builds report UIScreen.bounds in portrait even while the scene is landscape.
+  if (landscape && W < H) { const t = W; W = H; H = t; }
+  return { W, H, landscape, orientation };
+}
+
+// ---------------------------------------------------------------------------
+// State sampled from SpringBoard
+// ---------------------------------------------------------------------------
+const media = {
+  active: false, playing: false, title: "", artist: "", album: "",
+  appName: "", bundle: "", duration: 0, rate: 0,
+  baseElapsed: 0, baseAt: 0, holdUntil: 0,
+  trackKey: "", artKey: "", artImage: null, artTried: "",
+  controller: null, sharedLookedUp: false,
+};
+
+function getMediaController() {
+  if (media.controller) return media.controller;
+  if (media.sharedLookedUp) return null;
+  media.sharedLookedUp = true;
+  const C = K("SBMediaController");
+  if (!C) return null;
+  media.controller = call(C, "sharedInstance", [], null) || call(C, "sharedInstanceIfExists", [], null);
+  return media.controller;
+}
+
+function firstBySuffix(dict, suffixes) {
+  if (!dict || typeof dict !== "object" || dict.__h) return undefined;
+  let keys;
+  try { keys = Object.keys(dict); } catch (e) { return undefined; }
+  for (const suf of suffixes) {
+    for (const k of keys) {
+      if (k === suf || k.endsWith(suf)) return dict[k];
+    }
+  }
+  return undefined;
+}
+
+function textValue(v) {
+  if (typeof v === "string") return v;
+  if (typeof v === "number") return String(v);
+  return "";
+}
+
+function numberValue(v) {
+  if (typeof v === "number") return v;
+  if (typeof v === "string" && v.length && isFinite(Number(v))) return Number(v);
+  return NaN;
+}
+
+function mediaInfo(controller) {
+  let info = call(controller, "_nowPlayingInfo", [], null);
+  if (!info) info = call(controller, "nowPlayingInfo", [], null);
+  if (!info) info = call(controller, "valueForKey:", ["nowPlayingInfo"], null);
+  if (!info) info = call(controller, "valueForKey:", ["_nowPlayingInfo"], null);
+  return info;
+}
+
+function extractMedia(info) {
+  const title = textValue(firstBySuffix(info, ["NowPlayingInfoTitle", "Title"]));
+  const artist = textValue(firstBySuffix(info, ["NowPlayingInfoArtist", "Artist"]));
+  const album = textValue(firstBySuffix(info, ["NowPlayingInfoAlbum", "Album"]));
+  const duration = numberValue(firstBySuffix(info, ["NowPlayingInfoDuration", "Duration"]));
+  const elapsed = numberValue(firstBySuffix(info, ["NowPlayingInfoElapsedTime", "ElapsedTime"]));
+  const rate = numberValue(firstBySuffix(info, ["NowPlayingInfoPlaybackRate", "PlaybackRate"]));
+  const artwork = firstBySuffix(info, ["NowPlayingInfoArtworkData", "ArtworkData"]);
+  return { title, artist, album, duration, elapsed, rate, artwork };
+}
+
+function mediaElapsed(now) {
+  if (!media.baseAt) return 0;
+  let e = media.baseElapsed + (now - media.baseAt) * media.rate;
+  if (media.duration > 0) e = clamp(e, 0, media.duration);
+  return Math.max(0, e);
+}
+
+function sampleMedia(now) {
+  if (!pref("media")) { media.active = false; return; }
+  const mc = getMediaController();
+  if (!mc) { media.active = false; return; }
+  let playing = bool(call(mc, "isPlaying", [], false), false);
+  const info = mediaInfo(mc);
+  const ex = extractMedia(info);
+  const app = call(mc, "nowPlayingApplication", [], null);
+  let appName = textValue(call(app, "displayName", [], ""));
+  const bundle = textValue(call(app, "bundleIdentifier", [], ""));
+  if (!appName) appName = textValue(call(app, "bundleIdentifier", [], ""));
+  const hasTrack = !!ex.title || !!ex.artist || bool(call(mc, "hasTrack", [], false), false) || playing;
+  if (!hasTrack) {
+    media.active = false;
+    media.playing = false;
+    media.trackKey = "";
+    return;
+  }
+  const title = ex.title || appName || "Now Playing";
+  const artist = ex.artist || (ex.title ? appName : "");
+  const key = title + "\u0001" + artist + "\u0001" + ex.album + "\u0001" + appName + "\u0001" + bundle;
+  const changed = key !== media.trackKey;
+  if (changed) {
+    media.trackKey = key;
+    media.title = title;
+    media.artist = artist;
+    media.album = ex.album;
+    media.appName = appName;
+    media.bundle = bundle;
+    media.artKey = title + "\u0001" + artist + "\u0001" + ex.album;
+    media.artImage = null;
+    media.artTried = "";
+    media.baseElapsed = isFinite(ex.elapsed) ? ex.elapsed : 0;
+    media.baseAt = now;
+    media.rate = playing ? (isFinite(ex.rate) && ex.rate > 0 ? ex.rate : 1) : 0;
+    media.duration = isFinite(ex.duration) ? ex.duration : 0;
+  } else {
+    // Keep the clock honest when the reported elapsed value jumps (seek, track scrub, pause).
+    const pred = mediaElapsed(now);
+    if (isFinite(ex.elapsed) && Math.abs(ex.elapsed - pred) > 2.0) {
+      media.baseElapsed = ex.elapsed;
+      media.baseAt = now;
+    }
+    const wantRate = playing ? (isFinite(ex.rate) && ex.rate > 0 ? ex.rate : 1) : 0;
+    if (wantRate !== media.rate) {
+      media.baseElapsed = mediaElapsed(now);
+      media.baseAt = now;
+      media.rate = wantRate;
+    }
+    if (isFinite(ex.duration) && ex.duration > 0) media.duration = ex.duration;
+    if (appName) media.appName = appName;
+  }
+  if (ex.artwork && media.artTried !== media.artKey) {
+    media.artTried = media.artKey;
+    try {
+      const img = call(K("UIImage"), "imageWithData:", [ex.artwork], null);
+      if (img) media.artImage = img;
+    } catch (e) {}
+  }
+  if (playing) media.holdUntil = now + 2.5;
+  media.playing = playing;
+  media.active = playing || now < media.holdUntil || (expandedByUser && currentType === "media");
+}
+
+function mediaToggle() {
+  const mc = getMediaController();
+  if (mc) {
+    const ok = call(mc, "togglePlayPauseForEventSource:", [0], null);
+    if (ok === null) {
+      if (media.playing) call(mc, "pauseForEventSource:", [0], null);
+      else call(mc, "playForEventSource:", [0], null);
+    }
+  }
+  media.holdUntil = nowSec() + 3;
+  scheduleSoon(150);
+}
+function mediaNext() {
+  const mc = getMediaController();
+  if (mc) call(mc, "changeTrack:eventSource:", [1, 0], null);
+  scheduleSoon(200);
+}
+function mediaPrev() {
+  const mc = getMediaController();
+  if (mc) call(mc, "changeTrack:eventSource:", [-1, 0], null);
+  scheduleSoon(200);
+}
+
+// ---- battery / charging ----
+const battery = { state: 0, level: 0, enabled: false };
+
+function sampleBattery() {
+  let dev = call(K("UIDevice"), "currentDevice", [], null);
+  if (!dev) { battery.state = 0; return; }
+  if (!battery.enabled) {
+    call(dev, "setBatteryMonitoringEnabled:", [true], null);
+    battery.enabled = true;
+  }
+  battery.state = num(call(dev, "batteryState", [], 0), 0);
+  let lvl = num(call(dev, "batteryLevel", [], 0), 0);
+  if (!(lvl >= 0 && lvl <= 1)) lvl = 0;
+  battery.level = lvl;
+}
+
+function batterySymbol() {
+  const p = Math.round(battery.level * 100);
+  if (battery.state === 2 || battery.state === 3) {
+    if (p >= 95) return "battery.100.bolt";
+    if (p >= 60) return "battery.75";
+    if (p >= 35) return "battery.50";
+    if (p >= 10) return "battery.25";
+    return "battery.0";
+  }
+  if (p >= 95) return "battery.100";
+  if (p >= 60) return "battery.75";
+  if (p >= 35) return "battery.50";
+  if (p >= 10) return "battery.25";
+  return "battery.0";
+}
+
+// ---- volume ----
+const volume = { value: -1, lastSeen: -1, until: 0, hasShown: false };
+let volumeController = null;
+let volumeControllerLookedUp = false;
+
+function getVolumeController() {
+  if (volumeController) return volumeController;
+  if (volumeControllerLookedUp) return null;
+  volumeControllerLookedUp = true;
+  const app = sbApp();
+  if (app) volumeController = call(app, "volumeControl", [], null);
+  if (!volumeController) {
+    const C = K("SBVolumeControl");
+    if (C) volumeController = call(C, "sharedInstance", [], null);
+  }
+  return volumeController;
+}
+
+function currentVolume() {
+  const vc = getVolumeController();
+  let v = call(vc, "_effectiveVolume", [], NaN);
+  if (!isFinite(v)) v = call(vc, "volume", [], NaN);
+  if (!isFinite(v)) {
+    const session = call(K("AVAudioSession"), "sharedInstance", [], null);
+    v = call(session, "outputVolume", [], NaN);
+  }
+  if (!isFinite(v)) return NaN;
+  if (v > 1.5) v = v / 100;
+  return clamp(v, 0, 1);
+}
+
+function showVolume(value) {
+  if (!pref("volume")) return;
+  value = clamp(num(value, 0), 0, 1);
+  const now = nowSec();
+  volume.value = value;
+  volume.lastSeen = value;
+  volume.until = now + 1.5;
+  volume.hasShown = true;
+  scheduleSoon(10);
+}
+
+function onVolumeHUD(self, orig, value) {
+  if (active && pref("volume")) {
+    try { showVolume(num(value, 0)); } catch (e) {}
+    if (pref("replaceHUD")) return 1;       // suppress the stock volume HUD
+  }
+  orig(value);
+  return 1;
+}
+
+// ---- screen recording indicator ----
+const recording = { active: false, since: 0, manager: null };
+
+function sampleRecording(now) {
+  if (!pref("recording")) { recording.active = false; return; }
+  let rm = recording.manager;
+  if (!rm) {
+    const scene = activeScene();
+    if (scene) {
+      rm = call(scene, "recordingIndicatorManager", [], null);
+      if (!rm) {
+        const ctx = call(scene, "context", [], null);
+        if (ctx) rm = call(ctx, "recordingIndicatorManager", [], null);
+      }
+      recording.manager = rm;
+    }
+  }
+  let visible = false;
+  if (rm) {
+    visible = bool(call(rm, "isIndicatorVisible", [], null), null);
+    if (visible === null) visible = bool(call(rm, "indicatorVisible", [], false), false);
+  }
+  if (visible) {
+    if (!recording.active) recording.since = now;
+    recording.active = true;
+  } else {
+    recording.active = false;
+  }
+}
+
+// ---- Clock timer (MobileTimer framework, if loaded in SpringBoard) ----
+const timerState = { active: false, remaining: 0, duration: 0, polledAt: 0, title: "Timer", firing: false, manager: null, lookedUp: false };
+
+function sampleTimer(now) {
+  if (!pref("activities")) { timerState.active = false; return; }
+  const Mgr = K("MTTimerManager");
+  if (!Mgr) { timerState.active = false; return; }
+  if (!timerState.lookedUp) {
+    timerState.lookedUp = true;
+    try {
+      timerState.manager = call(Mgr, "new", [], null) || call(call(Mgr, "alloc", [], null), "init", [], null);
+    } catch (e) { timerState.manager = null; }
+  }
+  const mgr = timerState.manager;
+  if (!mgr) { timerState.active = false; return; }
+  let timer = null;
+  try {
+    timer = call(mgr, "currentTimer", [], null);
+    if (!timer) timer = call(mgr, "getCurrentTimerSync", [], null);
+    if (!timer) {
+      const list = call(mgr, "timersSync", [], null);
+      if (Array.isArray(list)) {
+        const MT = K("MTTimer");
+        for (const item of list) {
+          if (MT && call(MT, "isActiveTimer:", [item], false)) { timer = item; break; }
+          if (num(call(item, "remainingTime", [], 0), 0) > 0) { timer = item; break; }
+        }
+      }
+    }
+  } catch (e) { timer = null; }
+  if (!timer) { timerState.active = false; return; }
+  let isActive = false;
+  const MT = K("MTTimer");
+  if (MT) isActive = bool(call(MT, "isActiveTimer:", [timer], false), false);
+  const remaining = num(call(timer, "remainingTime", [], 0), 0);
+  if (remaining > 0) isActive = true;
+  if (!isActive) { timerState.active = false; return; }
+  timerState.active = true;
+  timerState.remaining = remaining;
+  timerState.duration = num(call(timer, "duration", [], 0), 0);
+  timerState.polledAt = now;
+  timerState.firing = bool(call(timer, "isFiring", [], false), false);
+  const title = textValue(call(timer, "displayTitle", [], ""));
+  timerState.title = title || "Timer";
+}
+
+function timerRemaining(now) {
+  if (!timerState.active) return 0;
+  let r = timerState.remaining - (now - timerState.polledAt);
+  if (r < 0) r = 0;
+  return r;
+}
+
+// ---- Live Activities (ActivityKit items) ----
+const generic = { active: false, primary: null, items: [] };
+
+function activitySymbol(bundle, name) {
+  const s = ((bundle || "") + " " + (name || "")).toLowerCase();
+  if (/timer|clock|mobiletimer/.test(s)) return "timer";
+  if (/phone|call|facetime|incall|voip|conversation/.test(s)) return "phone.fill";
+  if (/music|spotify|podcast|youtube|media|video|player|tv/.test(s)) return "music.note";
+  if (/map|navigation|direction|uber|lyft/.test(s)) return "location.fill";
+  if (/fitness|workout|health|run/.test(s)) return "figure.run";
+  if (/hotspot|wifi|network/.test(s)) return "personalhotspot";
+  if (/airdrop|share/.test(s)) return "airdrop";
+  if (/delivery|order|coffee|food|shop|bag/.test(s)) return "bag.fill";
+  if (/recording|screen/.test(s)) return "record.circle";
+  if (/weather/.test(s)) return "cloud.sun.fill";
+  return "app.badge.fill";
+}
+
+function normaliseActivityList(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (raw.__h) {
+    const objs = call(raw, "allObjects", [], null);
+    if (Array.isArray(objs)) return objs;
+    const one = call(raw, "anyObject", [], null);
+    return one ? [one] : [];
+  }
+  if (typeof raw === "object") {
+    const out = [];
+    for (const k of Object.keys(raw)) if (raw[k]) out.push(raw[k]);
+    return out;
+  }
+  return [];
+}
+
+function sampleActivities() {
+  if (!pref("activities")) { generic.active = false; generic.primary = null; generic.items = []; return; }
+  const AM = K("SBActivityManager");
+  if (!AM) { generic.active = false; generic.primary = null; generic.items = []; return; }
+  const am = call(AM, "sharedInstance", [], null);
+  if (!am) { generic.active = false; generic.primary = null; generic.items = []; return; }
+  let raw = null;
+  try { raw = call(am, "activities", [], null); } catch (e) { raw = null; }
+  const list = normaliseActivityList(raw);
+  const items = [];
+  for (const item of list) {
+    try {
+      const ident = textValue(call(item, "identifier", [], ""));
+      const desc = call(item, "descriptor", [], null);
+      if (!desc) continue;
+      const bundle = textValue(call(desc, "platterTargetBundleIdentifier", [], ""));
+      let appName = textValue(call(desc, "localizedAppName", [], ""));
+      if (!appName && bundle) appName = bundle.split(".").pop();
+      const important = bool(call(desc, "isImportant", [], false), false);
+      const score = num(call(item, "relevanceScore", [], 0), 0);
+      const key = (ident || "") + "|" + (bundle || "") + "|" + appName;
+      items.push({
+        id: ident, bundle, appName: appName || "Live Activity", important, score, key,
+        symbol: activitySymbol(bundle, appName),
+        title: appName || "Live Activity",
+        subtitle: "Live Activity",
+      });
+    } catch (e) {}
+  }
+  items.sort((a, b) => (b.important ? 1000 : 0) + b.score - ((a.important ? 1000 : 0) + a.score));
+  generic.items = items;
+  generic.primary = items.length ? items[0] : null;
+  generic.active = !!generic.primary;
+}
+
+// ---------------------------------------------------------------------------
+// Window and views
+// ---------------------------------------------------------------------------
+let ui = null;
+let currentType = null;
+let currentSignature = "";
+let currentAct = null;
+let expandedByUser = false;
+let lastRect = null;
+let lastRadius = 0;
+let hitTargets = [];
+let refs = {};
+let idleVisibleUntil = 0;
+let lastRenderAt = 0;
+let cachedGeo = null;
+let sceneTries = 0;
+let sceneMissingLogged = false;
+
+function makeColorWhite(alpha) { return white(alpha); }
+
+function createUI() {
+  if (ui && ui.win && ui.scene) return true;
+  const scene = activeScene();
+  if (!scene) return false;
+  const C = K("UIWindow");
+  if (!C) return false;
+  let win = call(C, "alloc", [], null);
+  if (!win) return false;
+  const made = call(win, "initWithWindowScene:", [scene], win);
+  if (made) win = made;
+  const containerC = K("UIView");
+  let container = call(containerC, "alloc", [], null);
+  container = call(container, "initWithFrame:", [[0, 0, 10, 10]], container);
+  call(win, "setWindowLevel:", [1500], null);
+  call(win, "setBackgroundColor:", [clearColor()], null);
+  call(win, "setOpaque:", [false], null);
+  call(win, "setTag:", [TAG], null);
+  call(win, "setUserInteractionEnabled:", [true], null);
+  call(win, "setHidden:", [true], null);
+  call(container, "setUserInteractionEnabled:", [true], null);
+  call(container, "setBackgroundColor:", [black(1)], null);
+  call(container, "setClipsToBounds:", [true], null);
+  call(win, "addSubview:", [container], null);
+  ui = { win, container, scene };
+  return true;
+}
+
+function ensureWindow() {
+  if (ui && ui.win) return true;
+  if (!createUI()) {
+    sceneTries++;
+    if (!sceneMissingLogged && sceneTries > 8) {
+      sceneMissingLogged = true;
+      log("Horizontal Island: waiting for a SpringBoard window scene");
+    }
+    return false;
+  }
+  return true;
+}
+
+function hideIsland() {
+  if (ui && ui.win) {
+    call(ui.win, "setHidden:", [true], null);
+  }
+  currentAct = null;
+  currentType = null;
+  currentSignature = "";
+  expandedByUser = false;
+  lastRect = null;
+  hitTargets = [];
+  refs = {};
+}
+
+// -- view factories --
+function addLabel(x, y, w, h, text, size, weight, alpha, align, mono) {
+  const C = K("UILabel");
+  let v = call(C, "alloc", [], null);
+  v = call(v, "initWithFrame:", [[x, y, w, h]], v);
+  call(v, "setText:", [text == null ? "" : String(text)], null);
+  const fsize = size * currentScale();
+  let font = null;
+  if (mono) font = call(K("UIFont"), "monospacedDigitSystemFontOfSize:weight:", [fsize, weight || 0], null);
+  if (!font) font = call(K("UIFont"), "systemFontOfSize:weight:", [fsize, weight || 0], null);
+  if (!font) font = call(K("UIFont"), "systemFontOfSize:", [fsize], null);
+  if (font) call(v, "setFont:", [font], null);
+  call(v, "setTextColor:", [white(alpha === undefined ? 1 : alpha)], null);
+  call(v, "setTextAlignment:", [align === undefined ? 0 : align], null);
+  call(v, "setNumberOfLines:", [1], null);
+  call(v, "setBackgroundColor:", [clearColor()], null);
+  call(v, "setUserInteractionEnabled:", [false], null);
+  call(ui.container, "addSubview:", [v], null);
+  return v;
+}
+
+function addImage(x, y, w, h, symbols, alpha) {
+  const iv = call(call(K("UIImageView"), "alloc", [], null), "initWithFrame:", [[x, y, w, h]], null);
+  if (!iv) return null;
+  const img = symbolImage(symbols);
+  if (img) call(iv, "setImage:", [img], null);
+  call(iv, "setContentMode:", [1], null);       // aspect fit
+  call(iv, "setTintColor:", [white(alpha === undefined ? 1 : alpha)], null);
+  call(iv, "setUserInteractionEnabled:", [false], null);
+  call(ui.container, "addSubview:", [iv], null);
+  return iv;
+}
+
+function symbolImage(symbols) {
+  const names = Array.isArray(symbols) ? symbols : [symbols];
+  const C = K("UIImage");
+  for (const s of names) {
+    const img = call(C, "systemImageNamed:", [s], null);
+    if (img) return img;
+  }
+  return null;
+}
+
+function addView(x, y, w, h, color) {
+  let v = call(K("UIView"), "alloc", [], null);
+  v = call(v, "initWithFrame:", [[x, y, w, h]], v);
+  call(v, "setBackgroundColor:", [color], null);
+  call(v, "setUserInteractionEnabled:", [false], null);
+  call(ui.container, "addSubview:", [v], null);
+  return v;
+}
+
+function addImageData(x, y, w, h, image, radius) {
+  let iv = call(K("UIImageView"), "alloc", [], null);
+  iv = call(iv, "initWithFrame:", [[x, y, w, h]], iv);
+  call(iv, "setImage:", [image], null);
+  call(iv, "setContentMode:", [2], null);        // aspect fill
+  call(iv, "setClipsToBounds:", [true], null);
+  const layer = call(iv, "layer", [], null);
+  if (layer) call(layer, "setCornerRadius:", [radius], null);
+  call(iv, "setUserInteractionEnabled:", [false], null);
+  call(ui.container, "addSubview:", [iv], null);
+  return iv;
+}
+
+function roundView(v, radius) {
+  call(v, "setClipsToBounds:", [true], null);
+  const layer = call(v, "layer", [], null);
+  if (layer) call(layer, "setCornerRadius:", [radius], null);
+}
+
+function addHit(x, y, w, h, fn) {
+  hitTargets.push({ x, y, w, h, fn });
+}
+
+function clearContent() {
+  const subs = call(ui.container, "subviews", [], null);
+  if (Array.isArray(subs)) for (const s of subs) call(s, "removeFromSuperview", [], null);
+  hitTargets = [];
+  refs = {};
+}
+
+function currentScale() {
+  return clamp(num(pref("scale"), 100) / 100, 0.7, 1.5);
+}
+function topOffset() {
+  return clamp(num(pref("top"), 8), 0, 60);
+}
+
+// ---------------------------------------------------------------------------
+// Activity selection
+// ---------------------------------------------------------------------------
+function pickActivity(now) {
+  if (volume.hasShown && volume.until > now && pref("volume")) return { type: "volume" };
+  if (media.active && pref("media")) return { type: "media" };
+  if (recording.active && pref("recording")) return { type: "recording" };
+  if (timerState.active) return { type: "timer" };
+  if (generic.active && generic.primary && pref("activities")) return { type: "generic", item: generic.primary };
+  if (pref("charging") && (battery.state === 2 || battery.state === 3)) return { type: "charging" };
+  if (now < idleVisibleUntil && pref("showOnTouch")) return { type: "idle" };
+  return null;
+}
+
+function supportsExpand(type) {
+  return type === "media" || type === "timer" || type === "generic" || type === "recording" || type === "charging";
+}
+
+function activitySignature(act, expanded) {
+  if (!act) return "none";
+  let s = act.type + "|" + (expanded ? "1" : "0");
+  if (act.type === "media") {
+    s += "|" + media.title + "|" + media.artist + "|" + media.album + "|" + media.appName + "|" + media.bundle + "|" + (media.playing ? "p" : "s") + "|" + (media.artImage ? "art" : "noart");
+  } else if (act.type === "timer") {
+    s += "|" + timerState.title + "|" + (timerState.firing ? "f" : "r");
+  } else if (act.type === "generic" && act.item) {
+    s += "|" + act.item.key + "|" + act.item.symbol;
+  }
+  return s;
+}
+
+function sizeFor(act, expanded, S) {
+  if (!act) return [0, 0];
+  if (expanded) {
+    switch (act.type) {
+      case "media": return [Math.round(380 * S), Math.round(172 * S)];
+      case "timer": return [Math.round(320 * S), Math.round(118 * S)];
+      case "generic": return [Math.round(320 * S), Math.round(112 * S)];
+      case "recording": return [Math.round(280 * S), Math.round(100 * S)];
+      case "charging": return [Math.round(280 * S), Math.round(116 * S)];
+    }
+  }
+  switch (act.type) {
+    case "idle": return [Math.round(126 * S), Math.round(BASE_HEIGHT * S)];
+    case "media": return [Math.round(230 * S), Math.round(BASE_HEIGHT * S)];
+    case "timer": return [Math.round(148 * S), Math.round(BASE_HEIGHT * S)];
+    case "generic": return [Math.round(190 * S), Math.round(BASE_HEIGHT * S)];
+    case "recording": return [Math.round(132 * S), Math.round(BASE_HEIGHT * S)];
+    case "charging": return [Math.round(128 * S), Math.round(BASE_HEIGHT * S)];
+    case "volume": return [Math.round(210 * S), Math.round(BASE_HEIGHT * S)];
+    default: return [Math.round(126 * S), Math.round(BASE_HEIGHT * S)];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Content builders
+// ---------------------------------------------------------------------------
+function buildCompact(act, w, h, S) {
+  if (act.type === "idle") return;
+  if (act.type === "media") {
+    const iconSize = 25 * S;
+    const iy = (h - iconSize) / 2;
+    if (media.artImage) addImageData(6 * S, iy, iconSize, iconSize, media.artImage, 6 * S);
+    else addImage(9 * S, (h - 20 * S) / 2, 20 * S, 20 * S, ["music.note"], 0.95);
+    const waveArea = 20 * S;
+    const title = media.title || media.appName || "Now Playing";
+    addLabel(38 * S, 0, w - 38 * S - waveArea - 18 * S, h, title, 12.5, 0.4, 0.95, 0, false);
+    refs.wave = [];
+    const barW = 2.4 * S, gap = 2.7 * S;
+    const wx = w - 10 * S - (barW * 4 + gap * 3);
+    for (let i = 0; i < 4; i++) {
+      const bar = addView(wx + i * (barW + gap), h / 2 - 3 * S, barW, 6 * S, white(0.92));
+      roundView(bar, barW / 2);
+      refs.wave.push({ view: bar, x: wx + i * (barW + gap), w: barW, h: h, i });
+    }
+    return;
+  }
+  if (act.type === "timer") {
+    addImage(12 * S, (h - 19 * S) / 2, 19 * S, 19 * S, ["timer"], 0.95);
+    refs.timeLabel = addLabel(37 * S, 0, w - 46 * S, h, formatTime(timerRemaining(nowSec())), 15, 0.45, 1, 0, true);
+    return;
+  }
+  if (act.type === "generic" && act.item) {
+    addImage(12 * S, (h - 19 * S) / 2, 19 * S, 19 * S, [act.item.symbol, "app.badge.fill"], 0.95);
+    addLabel(37 * S, 0, w - 46 * S, h, act.item.title, 13, 0.45, 0.95, 0, false);
+    return;
+  }
+  if (act.type === "recording") {
+    const dot = 8 * S;
+    const d = addView(14 * S, (h - dot) / 2, dot, dot, rgb(1, 0.22, 0.2));
+    roundView(d, dot / 2);
+    refs.timeLabel = addLabel(30 * S, 0, w - 38 * S, h, formatTime(nowSec() - (recording.since || nowSec())), 14, 0.45, 1, 0, true);
+    return;
+  }
+  if (act.type === "charging") {
+    refs.chargeIcon = addImage(11 * S, (h - 22 * S) / 2, 22 * S, 22 * S, [batterySymbol(), "battery.100.bolt", "bolt.fill"], 1);
+    if (refs.chargeIcon) call(refs.chargeIcon, "setTintColor:", [rgb(0.23, 0.86, 0.44)], null);
+    refs.chargeLabel = addLabel(37 * S, 0, w - 45 * S, h, Math.round(battery.level * 100) + "%", 14.5, 0.45, 1, 0, true);
+    return;
+  }
+  if (act.type === "volume") {
+    const v = volume.value < 0 ? 0 : volume.value;
+    const sym = v <= 0.001 ? ["speaker.slash.fill"] : v < 0.34 ? ["speaker.fill"] : v < 0.67 ? ["speaker.wave.1.fill"] : v < 0.95 ? ["speaker.wave.2.fill"] : ["speaker.wave.3.fill"];
+    refs.volIcon = addImage(11 * S, (h - 18 * S) / 2, 20 * S, 18 * S, sym, 1);
+    const bx = 38 * S, bw = w - 54 * S, bh = 5 * S, by = (h - bh) / 2;
+    addView(bx, by, bw, bh, white(0.25));
+    refs.volWidth = bw;
+    refs.volFill = addView(bx, by, Math.max(1, bw * v), bh, white(0.95));
+    roundView(refs.volFill, bh / 2);
+    refs.volBarX = bx;
+    return;
+  }
+}
+
+function buildExpanded(act, w, h, S) {
+  if (act.type === "media") {
+    const artSize = 76 * S;
+    const ax = 20 * S, ay = 20 * S;
+    if (media.artImage) {
+      addImageData(ax, ay, artSize, artSize, media.artImage, 14 * S);
+    } else {
+      const ph = addView(ax, ay, artSize, artSize, white(0.13));
+      roundView(ph, 14 * S);
+      addImage(ax + artSize / 2 - 16 * S, ay + artSize / 2 - 16 * S, 32 * S, 32 * S, ["music.note"], 0.85);
+    }
+    const tx = 112 * S, tw = w - tx - 20 * S;
+    addLabel(tx, 22 * S, tw, 26 * S, media.title || "Now Playing", 18, 0.45, 1, 0, false);
+    let sub = media.artist || "";
+    if (media.album) sub += (sub ? " · " : "") + media.album;
+    if (!sub) sub = media.appName || "Now Playing";
+    addLabel(tx, 49 * S, tw, 20 * S, sub, 13.5, 0.0, 0.65, 0, false);
+
+    // Previous / play-pause / next
+    const cy = 88 * S;
+    const cx = tx + tw / 2;
+    const prevX = cx - 42 * S, playX = cx, nextX = cx + 42 * S;
+    addImage(prevX - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["backward.fill"], 0.95);
+    const playIcon = addImage(playX - 13 * S, cy - 13 * S, 26 * S, 26 * S, [media.playing ? "pause.fill" : "play.fill"], 1);
+    addImage(nextX - 11 * S, cy - 11 * S, 22 * S, 22 * S, ["forward.fill"], 0.95);
+    addHit(prevX - 22 * S, cy - 20 * S, 44 * S, 40 * S, mediaPrev);
+    addHit(playX - 22 * S, cy - 20 * S, 44 * S, 40 * S, mediaToggle);
+    addHit(nextX - 22 * S, cy - 20 * S, 44 * S, 40 * S, mediaNext);
+
+    // Progress bar and times
+    const px = 20 * S, pw = w - 40 * S, py = 130 * S, ph = 4 * S;
+    addView(px, py, pw, ph, white(0.25));
+    refs.progressWidth = pw;
+    refs.progressFill = addView(px, py, 1, ph, white(0.95));
+    roundView(refs.progressFill, ph / 2);
+    refs.progressX = px;
+    refs.elapsedLabel = addLabel(px, py + 10 * S, 70 * S, 15 * S, "0:00", 11.5, 0.3, 0.55, 0, true);
+    refs.durationLabel = addLabel(w - px - 70 * S, py + 10 * S, 70 * S, 15 * S, "0:00", 11.5, 0.3, 0.55, 2, true);
+    return;
+  }
+  if (act.type === "timer") {
+    addImage(20 * S, 20 * S, 28 * S, 28 * S, ["timer"], 0.95);
+    addLabel(58 * S, 18 * S, w - 78 * S, 22 * S, timerState.title || "Timer", 15.5, 0.45, 0.95, 0, false);
+    addLabel(58 * S, 42 * S, w - 78 * S, 18 * S, timerState.firing ? "Timer Done" : "Timer", 12.5, 0.0, 0.55, 0, false);
+    refs.timeLabel = addLabel(18 * S, 60 * S, w - 36 * S, 44 * S, formatTime(timerRemaining(nowSec())), 34, 0.5, 1, 1, true);
+    return;
+  }
+  if (act.type === "generic" && act.item) {
+    addImage(22 * S, 26 * S, 34 * S, 34 * S, [act.item.symbol, "app.badge.fill"], 0.95);
+    addLabel(70 * S, 24 * S, w - 90 * S, 26 * S, act.item.title, 17, 0.45, 1, 0, false);
+    addLabel(70 * S, 50 * S, w - 90 * S, 20 * S, act.item.subtitle, 13, 0.0, 0.6, 0, false);
+    const line = addView(70 * S, 76 * S, w - 110 * S, 3 * S, white(0.2));
+    roundView(line, 1.5 * S);
+    return;
+  }
+  if (act.type === "recording") {
+    const dot = 10 * S;
+    const d = addView(22 * S, 23 * S, dot, dot, rgb(1, 0.22, 0.2));
+    roundView(d, dot / 2);
+    addLabel(42 * S, 16 * S, w - 62 * S, 24 * S, "Screen Recording", 16.5, 0.45, 0.95, 0, false);
+    refs.timeLabel = addLabel(42 * S, 42 * S, w - 62 * S, 30 * S, formatTime(nowSec() - (recording.since || nowSec())), 23, 0.5, 1, 0, true);
+    return;
+  }
+  if (act.type === "charging") {
+    refs.chargeIcon = addImage(22 * S, 28 * S, 48 * S, 48 * S, [batterySymbol(), "battery.100.bolt", "bolt.fill"], 1);
+    if (refs.chargeIcon) call(refs.chargeIcon, "setTintColor:", [rgb(0.23, 0.86, 0.44)], null);
+    addLabel(86 * S, 22 * S, w - 106 * S, 22 * S, battery.state === 3 ? "Battery Full" : "Charging", 16.5, 0.45, 0.95, 0, false);
+    refs.chargeLabel = addLabel(86 * S, 46 * S, w - 106 * S, 38 * S, Math.round(battery.level * 100) + "%", 30, 0.55, 1, 0, true);
+    return;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function animateWindowRect(oldRect, newRect, radius) {
+  try {
+    if (!ui || !ui.win || !oldRect || !newRect) return;
+    const ow = oldRect[2], oh = oldRect[3], nw = newRect[2], nh = newRect[3];
+    if (ow <= 0 || oh <= 0 || nw <= 0 || nh <= 0) return;
+    if (Math.abs(ow - nw) < 1 && Math.abs(oh - nh) < 1 && Math.abs(oldRect[0] - newRect[0]) < 1 && Math.abs(oldRect[1] - newRect[1]) < 1) return;
+    const winLayer = call(ui.win, "layer", [], null);
+    if (!winLayer) return;
+    const oldCenter = [oldRect[0] + ow / 2, oldRect[1] + oh / 2];
+    const newCenter = [newRect[0] + nw / 2, newRect[1] + nh / 2];
+    const oldBounds = [0, 0, ow, oh], newBounds = [0, 0, nw, nh];
+    const posAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["position"], null);
+    if (posAnim) {
+      call(posAnim, "setFromValue:", [call(K("NSValue"), "valueWithCGPoint:", [oldCenter], null)], null);
+      call(posAnim, "setToValue:", [call(K("NSValue"), "valueWithCGPoint:", [newCenter], null)], null);
+      call(posAnim, "setDuration:", [0.26], null);
+      const tf = call(K("CAMediaTimingFunction"), "functionWithName:", ["easeInEaseOut"], null);
+      if (tf) call(posAnim, "setTimingFunction:", [tf], null);
+      call(winLayer, "addAnimation:forKey:", [posAnim, "hi.position"], null);
+    }
+    const boundsAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["bounds"], null);
+    if (boundsAnim) {
+      call(boundsAnim, "setFromValue:", [call(K("NSValue"), "valueWithCGRect:", [oldBounds], null)], null);
+      call(boundsAnim, "setToValue:", [call(K("NSValue"), "valueWithCGRect:", [newBounds], null)], null);
+      call(boundsAnim, "setDuration:", [0.26], null);
+      const tf2 = call(K("CAMediaTimingFunction"), "functionWithName:", ["easeInEaseOut"], null);
+      if (tf2) call(boundsAnim, "setTimingFunction:", [tf2], null);
+      call(winLayer, "addAnimation:forKey:", [boundsAnim, "hi.bounds"], null);
+    }
+    const containerLayer = call(ui.container, "layer", [], null);
+    if (containerLayer && Math.abs(lastRadius - radius) > 0.5) {
+      const rAnim = call(K("CABasicAnimation"), "animationWithKeyPath:", ["cornerRadius"], null);
+      if (rAnim) {
+        call(rAnim, "setFromValue:", [lastRadius], null);
+        call(rAnim, "setToValue:", [radius], null);
+        call(rAnim, "setDuration:", [0.26], null);
+        call(containerLayer, "addAnimation:forKey:", [rAnim, "hi.radius"], null);
+      }
+    }
+  } catch (e) {}
+}
+
+function render(now) {
+  const geo = screenGeometry();
+  cachedGeo = geo;
+  if (!geo.landscape) {
+    if (currentAct) hideIsland();
+    else if (ui && ui.win) call(ui.win, "setHidden:", [true], null);
+    return;
+  }
+  if (!ensureWindow()) return;
+  if (!active) { hideIsland(); return; }
+
+  // Pick the activity to show.
+  let act = pickActivity(now);
+  if (!act) { hideIsland(); return; }
+
+  if (act.type !== currentType) {
+    currentType = act.type;
+    currentSignature = "";
+    expandedByUser = false;
+  }
+  const expanded = expandedByUser && supportsExpand(act.type);
+  const S = currentScale();
+  const sig = activitySignature(act, expanded);
+  const size = sizeFor(act, expanded, S);
+  const w = Math.min(size[0], geo.W - 16), h = size[1];
+  const x = Math.round((geo.W - w) / 2);
+  const y = Math.round(topOffset());
+  const rect = [x, y, w, h];
+
+  const needsRebuild = (sig !== currentSignature) || !lastRect || lastRect[2] !== w || lastRect[3] !== h;
+  if (needsRebuild) {
+    const oldRect = lastRect;
+    const radius = expanded ? Math.round(28 * S) : Math.round(h / 2);
+    clearContent();
+    call(ui.container, "setFrame:", [[0, 0, w, h]], null);
+    call(ui.container, "setBackgroundColor:", [black(1)], null);
+    call(ui.container, "setClipsToBounds:", [true], null);
+    const clayer = call(ui.container, "layer", [], null);
+    if (clayer) call(clayer, "setCornerRadius:", [radius], null);
+    call(ui.win, "setFrame:", [rect], null);
+    if (expanded) buildExpanded(act, w, h, S);
+    else buildCompact(act, w, h, S);
+
+    if (oldRect) animateWindowRect(oldRect, rect, radius);
+    lastRect = rect;
+    lastRadius = radius;
+    currentSignature = sig;
+  } else {
+    const frame = call(ui.win, "frame", [], null);
+    if (!Array.isArray(frame) || Math.abs(frame[0] - x) > 0.5 || Math.abs(frame[1] - y) > 0.5 || Math.abs(frame[2] - w) > 0.5 || Math.abs(frame[3] - h) > 0.5) {
+      call(ui.win, "setFrame:", [rect], null);
+      lastRect = rect;
+    }
+  }
+  call(ui.win, "setHidden:", [false], null);
+  currentAct = act;
+  lastRenderAt = now;
+  updateDynamic(now);
+}
+
+function updateDynamic(now) {
+  if (!currentType || !ui) return;
+  try {
+    if (currentType === "media") {
+      const elapsed = mediaElapsed(now);
+      const dur = media.duration || 0;
+      if (refs.elapsedLabel) call(refs.elapsedLabel, "setText:", [formatTime(elapsed)], null);
+      if (refs.durationLabel) call(refs.durationLabel, "setText:", [formatTime(dur)], null);
+      if (refs.progressFill && refs.progressWidth) {
+        const fw = dur > 0 ? Math.max(1, refs.progressWidth * clamp(elapsed / dur, 0, 1)) : 1;
+        const f = call(refs.progressFill, "frame", [], [0, 0, 1, 4]);
+        call(refs.progressFill, "setFrame:", [[refs.progressX || 20, f[1], fw, f[3]]], null);
+      }
+      updateWave(now);
+      return;
+    }
+    if (currentType === "timer") {
+      if (refs.timeLabel) call(refs.timeLabel, "setText:", [formatTime(timerRemaining(now))], null);
+      return;
+    }
+    if (currentType === "recording") {
+      if (refs.timeLabel) {
+        const elapsed = recording.since ? now - recording.since : 0;
+        call(refs.timeLabel, "setText:", [formatTime(elapsed)], null);
+      }
+      return;
+    }
+    if (currentType === "charging") {
+      if (refs.chargeLabel) call(refs.chargeLabel, "setText:", [Math.round(battery.level * 100) + "%"], null);
+      if (refs.chargeIcon) {
+        const sym = batterySymbol();
+        if (refs.chargeSymbol !== sym) {
+          const img = symbolImage([sym, "battery.100.bolt", "bolt.fill"]);
+          if (img) { call(refs.chargeIcon, "setImage:", [img], null); refs.chargeSymbol = sym; }
+        }
+      }
+      return;
+    }
+    if (currentType === "volume") {
+      if (refs.volFill && refs.volWidth) {
+        const v = clamp(volume.value < 0 ? 0 : volume.value, 0, 1);
+        const f = call(refs.volFill, "frame", [], [0, 0, 1, 5]);
+        call(refs.volFill, "setFrame:", [[refs.volBarX || 38, f[1], Math.max(1, refs.volWidth * v), f[3]]], null);
+      }
+      if (refs.volIcon) {
+        const v = clamp(volume.value < 0 ? 0 : volume.value, 0, 1);
+        const sym = v <= 0.001 ? "speaker.slash.fill" : v < 0.34 ? "speaker.fill" : v < 0.67 ? "speaker.wave.1.fill" : v < 0.95 ? "speaker.wave.2.fill" : "speaker.wave.3.fill";
+        if (refs.volSymbol !== sym) {
+          const img = symbolImage([sym, "speaker.wave.2.fill"]);
+          if (img) { call(refs.volIcon, "setImage:", [img], null); refs.volSymbol = sym; }
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+function updateWave(now) {
+  if (!refs.wave || !refs.wave.length) return;
+  const t = now;
+  for (const bar of refs.wave) {
+    let height;
+    if (media.playing) {
+      const v = 0.5 + 0.5 * Math.sin(t * 7.0 + bar.i * 1.9 + Math.sin(t * 3.1 + bar.i) * 0.8);
+      height = (4 + v * 12) * currentScale();
+    } else {
+      height = (4 + (bar.i % 2) * 3) * currentScale();
+    }
+    const hh = Math.min(height, bar.h - 6);
+    call(bar.view, "setFrame:", [[bar.x, (bar.h - hh) / 2, bar.w, hh]], null);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Touches and gestures
+// ---------------------------------------------------------------------------
+let touchState = null;
+
+function touchArray(event) {
+  const touches = call(event, "allTouches", [], null);
+  if (!touches) return [];
+  if (Array.isArray(touches)) return touches;
+  const objs = call(touches, "allObjects", [], null);
+  if (Array.isArray(objs)) return objs;
+  if (touches.__h) return [touches];
+  return [];
+}
+
+function touchPoint(touch) {
+  const win = call(touch, "window", [], null);
+  const p = call(touch, "locationInWindow", [], [0, 0]);
+  let sx = num(p[0], 0), sy = num(p[1], 0);
+  if (win) {
+    const f = call(win, "frame", [], [0, 0, 0, 0]);
+    sx += num(f[0], 0); sy += num(f[1], 0);
+  }
+  return { win, sx, sy, lx: num(p[0], 0), ly: num(p[1], 0) };
+}
+
+function isOurWindow(win) {
+  if (!win || !ui || !ui.win) return false;
+  return num(call(win, "tag", [], -1), -1) === TAG;
+}
+
+function nearIslandZone(x, y, geo) {
+  const S = currentScale();
+  const cx = geo.W / 2;
+  const band = Math.max(60 * S, topOffset() + BASE_HEIGHT * S + 28 * S);
+  return Math.abs(x - cx) <= Math.max(160 * S, 110) && y >= 0 && y <= band;
+}
+
+function inIslandRect(x, y) {
+  if (!lastRect) return false;
+  return x >= lastRect[0] && x <= lastRect[0] + lastRect[2] && y >= lastRect[1] && y <= lastRect[1] + lastRect[3];
+}
+
+function handleTap(lx, ly) {
+  const now = nowSec();
+  if (!currentAct) return;
+  if (currentAct.type === "idle") {
+    idleVisibleUntil = now + 2.5;
+    return;
+  }
+  if (currentAct.type === "volume") {
+    volume.until = now + 1.5;
+    return;
+  }
+  if (expandedByUser) {
+    // Controls of the expanded Now Playing card come first.
+    for (const t of hitTargets) {
+      if (lx >= t.x && lx <= t.x + t.w && ly >= t.y && ly <= t.y + t.h) {
+        try { t.fn(); } catch (e) {}
+        return;
+      }
+    }
+    expandedByUser = false;
+    currentSignature = "";
+    scheduleSoon(0);
+    return;
+  }
+  if (supportsExpand(currentAct.type)) {
+    expandedByUser = true;
+    currentSignature = "";
+    scheduleSoon(0);
+  }
+}
+
+function revealIdle(now) {
+  if (!pref("showOnTouch")) return;
+  if (currentAct && currentAct.type !== "idle") return;
+  idleVisibleUntil = now + 2.5;
+  scheduleSoon(0);
+}
+
+function handleEvent(event) {
+  if (!active || !event) return;
+  if (!ensureWindow()) return;
+  const geo = cachedGeo || screenGeometry();
+  if (!geo.landscape) return;
+  const touches = touchArray(event);
+  if (!touches.length) return;
+  const now = nowSec();
+  for (const touch of touches) {
+    try {
+      const phase = num(call(touch, "phase", [], -1), -1);
+      const pt = touchPoint(touch);
+      if (isOurWindow(pt.win)) {
+        if (phase === 0) {                                    // UITouchPhaseBegan
+          touchState = { sx: pt.sx, sy: pt.sy, lx: pt.lx, ly: pt.ly, started: Date.now(), moved: false };
+        } else if (phase === 1) {                             // Moved
+          if (touchState) {
+            const dx = pt.sx - touchState.sx, dy = pt.sy - touchState.sy;
+            if (Math.abs(dx) > 12 || Math.abs(dy) > 12) touchState.moved = true;
+            if (expandedByUser && dy < -28 && Math.abs(dx) < 80) {
+              expandedByUser = false;
+              currentSignature = "";
+              touchState = null;
+              scheduleSoon(0);
+            }
+          }
+        } else if (phase === 3 || phase === 4) {              // Ended / Cancelled
+          if (touchState) {
+            const dur = (Date.now() - touchState.started) / 1000;
+            if (phase === 3 && !touchState.moved) {
+              if (dur >= 0.45) {
+                if (currentAct && supportsExpand(currentAct.type) && !expandedByUser) {
+                  expandedByUser = true;
+                  currentSignature = "";
+                  scheduleSoon(0);
+                }
+              } else {
+                handleTap(pt.lx, pt.ly);
+              }
+            }
+            touchState = null;
+          }
+        }
+      } else {
+        if (phase === 0) {
+          if (expandedByUser && !inIslandRect(pt.sx, pt.sy)) {
+            expandedByUser = false;
+            currentSignature = "";
+            scheduleSoon(0);
+          }
+          if (nearIslandZone(pt.sx, pt.sy, geo)) revealIdle(now);
+        }
+      }
+    } catch (e) {}
+  }
+}
+
+function onSendEvent(self, orig, event) {
+  if (active) {
+    try { handleEvent(event); } catch (e) {}
+  }
+  orig(event);
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Settings and lifecycle
+// ---------------------------------------------------------------------------
+let soonScheduled = false;
+function scheduleSoon(ms) {
+  if (soonScheduled) return;
+  soonScheduled = true;
+  after(Math.max(0.02, (ms || 0) / 1000), () => {
+    soonScheduled = false;
+    if (active) tick();
+  });
+}
+
+function onPrefsChanged() {
+  currentSignature = "";
+  if (ui && ui.win) call(ui.win, "setHidden:", [true], null);
+  lastRect = null;
+  scheduleSoon(0);
+}
+
+function onTweakSwitch(state) {
+  active = !!state;
+  if (!active) hideIsland();
+  else scheduleSoon(0);
+}
+
+function tick() {
+  if (!active) return;
+  const now = nowSec();
+  try {
+    // Volume fallback (also catches changes made from Control Center or hardware keys).
+    if (pref("volume")) {
+      const v = currentVolume();
+      if (isFinite(v)) {
+        if (!volume.hasShown) volume.lastSeen = v;
+        else if (Math.abs(v - volume.lastSeen) > 0.005) {
+          showVolume(v);
+        }
+        volume.lastSeen = v;
+      }
+    }
+    sampleBattery();
+    sampleMedia(now);
+    sampleRecording(now);
+    sampleTimer(now);
+    sampleActivities();
+    // Expire idle visibility and volume state naturally; render decides what to show.
+    if (idleVisibleUntil && now > idleVisibleUntil && (!currentAct || currentAct.type === "idle")) {
+      idleVisibleUntil = 0;
+    }
+    render(now);
+  } catch (e) {
+    verboseLog("tick: " + e);
+  }
+}
+
+function waveTick() {
+  if (!active) return;
+  try {
+    if (currentType === "media" && media.active && media.playing) updateWave(nowSec());
+  } catch (e) {}
+}
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+let hooked = 0;
+try { if (hook("SpringBoard", "sendEvent:", onSendEvent)) hooked++; } catch (e) {}
+try { if (hook("SBVolumeControl", "_presentVolumeHUDWithVolume:", onVolumeHUD)) hooked++; } catch (e) {}
+
+onPrefs(onPrefsChanged);
+onSwitch(onTweakSwitch);
+every(POLL, tick);
+every(0.16, waveTick);
+tick();
+log("Horizontal Island started (" + hooked + " hooks, " + device.model + ", iOS " + device.system + ")");
